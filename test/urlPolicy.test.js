@@ -272,3 +272,154 @@ test("an allowance of zero refuses with a whole-day wait instead of crashing", (
   assert.equal(result.decisions[0].granted, false);
   assert.equal(result.decisions[0].retryAfterSeconds, 86400);
 });
+
+// Named accounts: `accountAllowances` replaces the tier's numbers for a listed uid only.
+
+const TIER_IDENTITIES = {
+  guest: { anonymous: true, createdAtMs: NOW - 400 * DAY_MS, premium: false },
+  newAccount: { anonymous: false, createdAtMs: NOW - DAY_MS, premium: false },
+  free: { anonymous: false, createdAtMs: NOW - 400 * DAY_MS, premium: false },
+  premium: { anonymous: false, createdAtMs: NOW - 400 * DAY_MS, premium: true },
+};
+const NAMED = { books: 200, samples: 150 };
+
+test("parseUrlPolicy has no named accounts without a usable accountAllowances map", () => {
+  for (const raw of [undefined, null, "qa-1", 7, true, [], [{ books: 9, samples: 9 }], {}]) {
+    const policy = parseUrlPolicy({ accountAllowances: raw });
+    assert.ok(policy.accountAllowances instanceof Map);
+    assert.equal(policy.accountAllowances.size, 0);
+  }
+  assert.equal(parseUrlPolicy({}).accountAllowances.size, 0);
+  // Each policy gets its own map, never the default's.
+  assert.notEqual(parseUrlPolicy({}).accountAllowances, DEFAULT_URL_POLICY.accountAllowances);
+});
+
+test("parseUrlPolicy reads a named account's two numbers", () => {
+  const policy = parseUrlPolicy({ accountAllowances: { "qa-1": NAMED, "qa-2": { books: 0, samples: 3, note: "x" } } });
+  assert.deepEqual([...policy.accountAllowances], [["qa-1", NAMED], ["qa-2", { books: 0, samples: 3 }]]);
+});
+
+test("parseUrlPolicy drops a named account whose numbers are missing or not numbers", () => {
+  const policy = parseUrlPolicy({
+    accountAllowances: {
+      "no-samples": { books: 200 },
+      "no-books": { samples: 200 },
+      "string-number": { books: "200", samples: 200 },
+      "blank": { books: "", samples: 200 },
+      "negative": { books: -1, samples: 200 },
+      "nan": { books: NaN, samples: 200 },
+      "infinite": { books: Infinity, samples: 200 },
+      "null-number": { books: null, samples: 200 },
+      "nested": { books: { value: 200 }, samples: 200 },
+      "not-an-object": 200,
+      "null-entry": null,
+      "text-entry": "200",
+      "": NAMED,
+      "kept": NAMED,
+    },
+  });
+  assert.deepEqual([...policy.accountAllowances], [["kept", NAMED]]);
+});
+
+test("parseUrlPolicy clamps a named account to the maximum and to whole numbers", () => {
+  const { MAX_ACCOUNT_ALLOWANCE } = require("../lib/shared/urlPolicy");
+  assert.equal(MAX_ACCOUNT_ALLOWANCE, 1000);
+  const policy = parseUrlPolicy({
+    accountAllowances: {
+      typo: { books: 2000000, samples: 1001 },
+      edge: { books: 1000, samples: 999 },
+      fraction: { books: 12.9, samples: 0.5 },
+      huge: { books: Number.MAX_VALUE, samples: 1 },
+    },
+  });
+  assert.deepEqual(policy.accountAllowances.get("typo"), { books: 1000, samples: 1000 });
+  assert.deepEqual(policy.accountAllowances.get("edge"), { books: 1000, samples: 999 });
+  assert.deepEqual(policy.accountAllowances.get("fraction"), { books: 12, samples: 0 });
+  assert.deepEqual(policy.accountAllowances.get("huge"), { books: 1000, samples: 1 });
+});
+
+test("a named account gets its own allowance in every signed-in tier, attested or not", () => {
+  for (const appCheckTier of [true, false]) {
+    const policy = parseUrlPolicy({ appCheckTier, accountAllowances: { "qa-1": NAMED } });
+    for (const tier of ["newAccount", "free", "premium"]) {
+      for (const attested of [true, false]) {
+        const result = allowanceFor({ uid: "qa-1", ...TIER_IDENTITIES[tier], attested }, policy, NOW);
+        assert.deepEqual(result, { tier, attested: attested || !appCheckTier, allowance: NAMED, override: true });
+      }
+    }
+  }
+});
+
+test("an account that is not named gets exactly what it gets with no map", () => {
+  const withMap = parseUrlPolicy({ accountAllowances: { "qa-1": NAMED } });
+  const withoutMap = parseUrlPolicy({});
+  for (const tier of Object.keys(TIER_IDENTITIES)) {
+    for (const attested of [true, false]) {
+      for (const uid of ["someone-else", "QA-1", "qa-1 ", "", undefined]) {
+        const identity = { uid, ...TIER_IDENTITIES[tier], attested };
+        const result = allowanceFor(identity, withMap, NOW);
+        const table = attested ? DEFAULT_URL_POLICY.attested : DEFAULT_URL_POLICY.unattested;
+        assert.deepEqual(result, { tier, attested, allowance: table[tier] });
+        assert.deepEqual(result, allowanceFor(identity, withoutMap, NOW));
+        assert.equal("override" in result, false);
+      }
+    }
+  }
+});
+
+test("an identity with no uid, as built before named accounts, is never overridden", () => {
+  const policy = parseUrlPolicy({ accountAllowances: { undefined: NAMED } });
+  const identity = { ...TIER_IDENTITIES.free, attested: true };
+  assert.deepEqual(allowanceFor(identity, policy, NOW), {
+    tier: "free",
+    attested: true,
+    allowance: DEFAULT_URL_POLICY.attested.free,
+  });
+});
+
+test("a uid that is an inherited property name is not a named account", () => {
+  const policy = parseUrlPolicy({ accountAllowances: { "qa-1": NAMED } });
+  for (const uid of ["constructor", "__proto__", "toString", "hasOwnProperty", "size", "get"]) {
+    const result = allowanceFor({ uid, ...TIER_IDENTITIES.free, attested: true }, policy, NOW);
+    assert.deepEqual(result, { tier: "free", attested: true, allowance: DEFAULT_URL_POLICY.attested.free });
+  }
+});
+
+test("a named guest keeps the guest allowance, with or without a subscription", () => {
+  const policy = parseUrlPolicy({ accountAllowances: { "guest-1": NAMED } });
+  for (const attested of [true, false]) {
+    const table = attested ? DEFAULT_URL_POLICY.attested : DEFAULT_URL_POLICY.unattested;
+    assert.deepEqual(allowanceFor({ uid: "guest-1", ...TIER_IDENTITIES.guest, attested }, policy, NOW), {
+      tier: "guest",
+      attested,
+      allowance: table.guest,
+    });
+    // Anonymous with a subscription is premium by tier but still shares its device's lists.
+    assert.deepEqual(
+      allowanceFor({ uid: "guest-1", ...TIER_IDENTITIES.guest, premium: true, attested }, policy, NOW),
+      { tier: "premium", attested, allowance: table.premium }
+    );
+  }
+});
+
+test("a named account can also be given less than its tier", () => {
+  const policy = parseUrlPolicy({ accountAllowances: { "qa-1": { books: 0, samples: 0 } } });
+  const { allowance, override } = allowanceFor({ uid: "qa-1", ...TIER_IDENTITIES.premium, attested: true }, policy, NOW);
+  assert.equal(override, true);
+  const result = decide({ books: [stream("a")], allowance });
+  assert.equal(result.decisions[0].granted, false);
+});
+
+test("a named account is issued past its tier's limit and refused at its own", () => {
+  const policy = parseUrlPolicy({ accountAllowances: { "qa-1": { books: 30, samples: 30 } } });
+  const recentBooks = Array.from({ length: 29 }, (_, i) => entry(`g${i}`, 1));
+  const identity = { ...TIER_IDENTITIES.premium, attested: false };
+
+  const named = allowanceFor({ uid: "qa-1", ...identity }, policy, NOW).allowance;
+  const forNamed = decide({ books: [stream("n1"), stream("n2")], state: ledger({ recentBooks }), allowance: named });
+  assert.deepEqual(forNamed.decisions.map((d) => [d.granted, d.allowance, d.used]), [[true, 30, 30], [false, 30, 30]]);
+
+  const unnamed = allowanceFor({ uid: "other", ...identity }, policy, NOW).allowance;
+  const forOther = decide({ books: [stream("n1")], state: ledger({ recentBooks }), allowance: unnamed });
+  assert.deepEqual(forOther.decisions.map((d) => [d.granted, d.allowance, d.used]), [[false, 25, 29]]);
+});

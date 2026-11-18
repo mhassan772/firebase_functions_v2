@@ -32,12 +32,22 @@ export interface UrlPolicy {
   keyVersion: string;
   attested: AllowanceTable;
   unattested: AllowanceTable;
+  /**
+   * Allowances of named accounts, by Firebase uid; an entry replaces the tier's numbers.
+   *
+   * A map, not a record, because a uid is an arbitrary string and must never match an inherited
+   * property such as `constructor`.
+   */
+  accountAllowances: ReadonlyMap<string, Allowance>;
 }
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Entries a recent list keeps while `enforce` is off, so a scraper cannot grow the document. */
 const RECENT_LIST_CAP = 500;
+
+/** The most a named account can be given, so a typo cannot make an account unlimited. */
+export const MAX_ACCOUNT_ALLOWANCE = 1000;
 
 export const DEFAULT_URL_POLICY: UrlPolicy = {
   minBuild: 0,
@@ -59,6 +69,7 @@ export const DEFAULT_URL_POLICY: UrlPolicy = {
     free: { books: 5, samples: 5 },
     premium: { books: 25, samples: 25 },
   },
+  accountAllowances: new Map(),
 };
 
 /**
@@ -83,6 +94,7 @@ export function parseUrlPolicy(raw: unknown): UrlPolicy | null {
         : DEFAULT_URL_POLICY.keyVersion,
     attested: parseTable(block.attested, DEFAULT_URL_POLICY.attested),
     unattested: parseTable(block.unattested, DEFAULT_URL_POLICY.unattested),
+    accountAllowances: parseAccountAllowances(block.accountAllowances),
   };
 }
 
@@ -101,6 +113,33 @@ function parseTable(raw: unknown, defaults: AllowanceTable): AllowanceTable {
   return { guest: tier("guest"), newAccount: tier("newAccount"), free: tier("free"), premium: tier("premium") };
 }
 
+/**
+ * Reads `accountAllowances`, a map from Firebase uid to `{ books, samples }`.
+ *
+ * An entry replaces a tier's numbers instead of filling gaps in them, so there is no default to
+ * fall back on: an entry that is not two stored numbers is dropped whole and the account keeps
+ * its tier. Numeric strings are refused here, unlike the tier tables, because `Number("")` is 0
+ * and a blank cell would lock the account out.
+ */
+function parseAccountAllowances(raw: unknown): Map<string, Allowance> {
+  const allowances = new Map<string, Allowance>();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return allowances;
+  for (const [uid, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!uid || !value || typeof value !== "object") continue;
+    const entry = value as Record<string, unknown>;
+    const books = accountNumber(entry.books);
+    const samples = accountNumber(entry.samples);
+    if (books !== null && samples !== null) allowances.set(uid, { books, samples });
+  }
+  return allowances;
+}
+
+/** A whole number from 0 to [MAX_ACCOUNT_ALLOWANCE], or null when the value is not usable. */
+function accountNumber(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  return Math.min(Math.floor(value), MAX_ACCOUNT_ALLOWANCE);
+}
+
 function numberOr(value: unknown, fallback: number): number {
   const n = typeof value === "string" ? Number(value) : value;
   return typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : fallback;
@@ -115,6 +154,8 @@ export function policyApplies(policy: UrlPolicy | null, buildNumber: unknown): b
 }
 
 export interface RequestIdentity {
+  /** The Firebase uid, matched against `accountAllowances`. */
+  uid: string;
   anonymous: boolean;
   /** Account creation time; null when unknown, which counts as an old account. */
   createdAtMs: number | null;
@@ -136,13 +177,26 @@ export function tierFor(identity: RequestIdentity, policy: UrlPolicy, nowMs: num
   return "free";
 }
 
+/**
+ * The allowance a request is decided against.
+ *
+ * An account named in `accountAllowances` gets its own numbers whatever its tier and whether or
+ * not it is attested; `override` is set only then, so every other account's result is unchanged.
+ * The tier is still worked out and reported.
+ *
+ * A guest is never overridden. Its count is the longer of its own list and its device's shared
+ * list, so a raised guest would fill the device's list and every other guest on that device
+ * would be refused until those entries aged out.
+ */
 export function allowanceFor(
   identity: RequestIdentity,
   policy: UrlPolicy,
   nowMs: number
-): { tier: Tier; attested: boolean; allowance: Allowance } {
+): { tier: Tier; attested: boolean; allowance: Allowance; override?: true } {
   const tier = tierFor(identity, policy, nowMs);
   const attested = identity.attested || !policy.appCheckTier;
+  const named = identity.anonymous ? undefined : policy.accountAllowances.get(identity.uid);
+  if (named) return { tier, attested, allowance: named, override: true };
   const table = attested ? policy.attested : policy.unattested;
   return { tier, attested, allowance: table[tier] };
 }
