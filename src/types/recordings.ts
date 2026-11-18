@@ -49,6 +49,14 @@ export interface AppSettings {
   popularPodcastsAuditRetentionDays?: number;
   /** Entries kept in each podcast ranking. Defaults to 50. */
   numberOfPopularPodcastsToReturn?: number;
+  /** Days of listening the episode chart counts. Defaults to 30, never above popularPodcastsDays. */
+  popularEpisodesDays?: number;
+  /** Distinct listeners an episode needs to enter the episode chart. Defaults to 10. */
+  popularEpisodesMinListeners?: number;
+  /** Most episodes of one podcast in the episode chart. Defaults to 2. */
+  popularEpisodesPerPodcast?: number;
+  /** Entries kept in the episode chart. Defaults to 100. */
+  numberOfPopularEpisodesToReturn?: number;
 }
 
 export type Narrators = {

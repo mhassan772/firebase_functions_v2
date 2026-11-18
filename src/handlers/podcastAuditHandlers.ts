@@ -25,6 +25,33 @@ export const DEFAULT_POPULAR_PODCASTS_SETTINGS: PopularPodcastsSettings = {
   listLength: 50,
 };
 
+export const DEFAULT_POPULAR_EPISODES_SETTINGS: PopularEpisodesSettings = {
+  windowDays: 30,
+  minListeners: 10,
+  perPodcast: 2,
+  listLength: 100,
+};
+
+/** Seconds into an episode from which its listener counts toward the episode chart. */
+export const EPISODE_LISTEN_SECONDS = 300;
+
+/** The app treats an episode as finished this close to its end, so a short episode can count too. */
+const EPISODE_END_TOLERANCE_SECONDS = 2;
+
+/**
+ * Episodes of one user stamped in the same second, from this many up, were marked as heard
+ * together rather than listened to.
+ *
+ * The app's selection mode marks a whole podcast as heard, writing each episode at its end one
+ * after another; its database keeps whole seconds, so they share one. Playback writes one
+ * episode at a time. Measured on 2026-11-18: 99% of such groups were from a single podcast and
+ * 91% of their episodes sat exactly at their end.
+ */
+export const BULK_MARK_GROUP_SIZE = 5;
+
+/** Most episodes one listen record keeps, the latest listened first, so a record stays small. */
+export const MAX_EPISODES_PER_RECORD = 100;
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 export type PodcastAuditAction = "follow" | "listen";
@@ -34,6 +61,13 @@ export interface PodcastAuditData {
   user_guid: string;
   action: PodcastAuditAction;
   timestamp: Date;
+  /**
+   * On a listen record: the episodes of this podcast the user counts as a listener of, each
+   * with when they last listened, in epoch milliseconds. Absent when there are none.
+   *
+   * Plain numbers rather than dates, so the backfill file and the daily job write one shape.
+   */
+  episodes?: Record<string, number>;
 }
 
 export interface ConvertedPodcastAuditData {
@@ -61,17 +95,35 @@ export interface PopularPodcastsSettings {
   listLength: number;
 }
 
+export interface PopularEpisodesSettings {
+  /** Days of listening the episode chart counts; never more than the podcast rankings' window. */
+  windowDays: number;
+  /** Distinct listeners an episode needs to be ranked. */
+  minListeners: number;
+  /** Most episodes of one podcast in the chart. */
+  perPodcast: number;
+  listLength: number;
+}
+
 /** One entry of a ranking document. */
 export interface RankedPodcast {
   podcast_id: string;
   users: number;
 }
 
-/** The fields the ranking needs from an audit document. */
+/** One ranked episode, before its title and audio link are added. */
+export interface RankedEpisode {
+  episode_id: string;
+  podcast_id: string;
+  users: number;
+}
+
+/** The fields the rankings need from an audit document. */
 export interface AuditRecord {
   podcast_id?: unknown;
   user_guid?: unknown;
   action?: unknown;
+  episodes?: unknown;
 }
 
 /** A source document as read from Firestore. */
@@ -152,6 +204,23 @@ export function podcastIndexIdOf(podcastId: unknown): number | null {
 export function canonicalPodcastId(value: unknown): string | null {
   const indexId = podcastIndexIdOf(value);
   return indexId !== null ? `${PODCAST_ID_PREFIX}${indexId}` : asId(value);
+}
+
+/** Prefix the app puts before a Podcast Index episode id to form its episode ids (`e-63063500232`). */
+export const EPISODE_ID_PREFIX = "e-";
+
+/** The Podcast Index episode id inside an app episode id, or null for any other shape. */
+export function episodeIndexIdOf(episodeId: unknown): number | null {
+  const id = asId(episodeId);
+  if (id === null || !id.startsWith(EPISODE_ID_PREFIX)) {
+    return null;
+  }
+  const digits = id.slice(EPISODE_ID_PREFIX.length);
+  if (!/^\d+$/.test(digits)) {
+    return null;
+  }
+  const number = Number(digits);
+  return Number.isSafeInteger(number) && number > 0 ? number : null;
 }
 
 function asId(value: unknown): string | null {
@@ -239,20 +308,72 @@ export function isListened(positionInSeconds: number, deleted: boolean): boolean
 }
 
 /**
+ * Whether a user counts as a listener of an episode for the episode chart: five minutes in,
+ * or at its end, on an episode not deleted.
+ *
+ * Stricter than `isListened`, which ranks podcasts: opening an episode is enough to show
+ * interest in a podcast, but not to call that episode listened to.
+ */
+export function isEpisodeListener(positionInSeconds: number, duration: number, deleted: boolean): boolean {
+  if (deleted || positionInSeconds <= 0) {
+    return false;
+  }
+  return (
+    positionInSeconds >= EPISODE_LISTEN_SECONDS ||
+    (duration > 0 && positionInSeconds >= duration - EPISODE_END_TOLERANCE_SECONDS)
+  );
+}
+
+/** The `updatedAt` times, in milliseconds, that `BULK_MARK_GROUP_SIZE` or more of a user's episodes share. */
+function bulkMarkTimes(items: Record<string, unknown>[]): Set<number> {
+  const counts = new Map<number, number>();
+  for (const item of items) {
+    const time = parseDate(item.updatedAt)?.getTime();
+    if (time !== undefined) {
+      counts.set(time, (counts.get(time) ?? 0) + 1);
+    }
+  }
+  const bulk = new Set<number>();
+  for (const [time, count] of counts) {
+    if (count >= BULK_MARK_GROUP_SIZE) {
+      bulk.add(time);
+    }
+  }
+  return bulk;
+}
+
+/** The latest `MAX_EPISODES_PER_RECORD` episodes of a record, as the map a listen record stores. */
+function latestEpisodes(episodes: Map<string, number>): Record<string, number> {
+  const latest = [...episodes].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, MAX_EPISODES_PER_RECORD);
+  return Object.fromEntries(latest);
+}
+
+/**
  * One listen event per podcast in a stored `episode_progress/{uid}` document, dated by the
  * latest `updatedAt` among its listened episodes, so a recent listen re-dates an old one.
+ *
+ * Each event also lists the podcast's episodes the user is a listener of (see
+ * `isEpisodeListener`), which the episode chart counts from the same records. Episodes marked
+ * as heard in bulk (see `BULK_MARK_GROUP_SIZE`) still date the podcast, as they always have,
+ * but are not listed: nobody listened to them.
  *
  * Episodes without a podcast id are left out silently; they cannot be ranked.
  */
 export function listenEventsFromDoc(uid: string, data: unknown): AuditEventsResult {
   const latestByPodcast = new Map<string, Date>();
+  const episodesByPodcast = new Map<string, Map<string, number>>();
+  const items = asList(data, "episodes");
+  const bulkTimes = bulkMarkTimes(items);
   let skipped = 0;
-  for (const item of asList(data, "episodes")) {
+  for (const item of items) {
     const podcastId = canonicalPodcastId(item.podcastId);
-    if (podcastId === null || asId(item.episodeId) === null) {
+    const episodeId = asId(item.episodeId);
+    if (podcastId === null || episodeId === null) {
       continue;
     }
-    if (!isListened(asNumber(item.positionInSeconds), item.deleted === true)) {
+    const position = asNumber(item.positionInSeconds);
+    const deleted = item.deleted === true;
+    if (!isListened(position, deleted)) {
       continue;
     }
     const date = parseDate(item.updatedAt);
@@ -264,12 +385,33 @@ export function listenEventsFromDoc(uid: string, data: unknown): AuditEventsResu
     if (!latest || date > latest) {
       latestByPodcast.set(podcastId, date);
     }
+    if (
+      episodeIndexIdOf(episodeId) !== null &&
+      !bulkTimes.has(date.getTime()) &&
+      isEpisodeListener(position, asNumber(item.duration), deleted)
+    ) {
+      let episodes = episodesByPodcast.get(podcastId);
+      if (!episodes) {
+        episodes = new Map();
+        episodesByPodcast.set(podcastId, episodes);
+      }
+      episodes.set(episodeId, Math.max(episodes.get(episodeId) ?? 0, date.getTime()));
+    }
   }
-  const events: AuditEvent[] = [...latestByPodcast].map(([podcastId, timestamp]) => ({
-    collection: PODCAST_AUDIT_COLLECTION,
-    id: auditDocId("listen", uid, podcastId),
-    data: { podcast_id: podcastId, user_guid: uid, action: "listen", timestamp },
-  }));
+  const events: AuditEvent[] = [...latestByPodcast].map(([podcastId, timestamp]) => {
+    const episodes = episodesByPodcast.get(podcastId);
+    return {
+      collection: PODCAST_AUDIT_COLLECTION,
+      id: auditDocId("listen", uid, podcastId),
+      data: {
+        podcast_id: podcastId,
+        user_guid: uid,
+        action: "listen",
+        timestamp,
+        ...(episodes ? { episodes: latestEpisodes(episodes) } : {}),
+      },
+    };
+  });
   return { events, skipped };
 }
 
@@ -294,7 +436,8 @@ export function changedSince(doc: SourceDoc, since: Date): boolean {
 /**
  * Keeps events dated within retention and pulls future dates back to `now`.
  *
- * A device clock running ahead would otherwise date an event that never ages out.
+ * A device clock running ahead would otherwise date an event that never ages out. The
+ * episodes a listen event lists are held to the same two limits.
  */
 export function withinRetention(events: AuditEvent[], now: Date, retentionDays: number): AuditEvent[] {
   const start = now.getTime() - retentionDays * DAY_MS;
@@ -304,9 +447,36 @@ export function withinRetention(events: AuditEvent[], now: Date, retentionDays: 
     if (time < start) {
       continue;
     }
-    kept.push(time > now.getTime() ? ({ ...event, data: { ...event.data, timestamp: new Date(now) } } as AuditEvent) : event);
+    let data: Record<string, unknown> = event.data as unknown as Record<string, unknown>;
+    if (time > now.getTime()) {
+      data = { ...data, timestamp: new Date(now) };
+    }
+    if (data.episodes !== undefined) {
+      const { episodes: listed, ...rest } = data;
+      const episodes = episodesWithin(listed, start, now.getTime());
+      data = episodes ? { ...rest, episodes } : rest;
+    }
+    kept.push(data === (event.data as unknown) ? event : ({ ...event, data } as unknown as AuditEvent));
   }
   return kept;
+}
+
+/** The listed episodes dated from `start` on, none later than `now`; undefined when none are left. */
+function episodesWithin(listed: unknown, start: number, now: number): Record<string, number> | undefined {
+  if (listed === null || typeof listed !== "object" || Array.isArray(listed)) {
+    return undefined;
+  }
+  const kept: Record<string, number> = {};
+  let any = false;
+  for (const [episodeId, value] of Object.entries(listed as Record<string, unknown>)) {
+    const time = parseDate(value)?.getTime();
+    if (time === undefined || time < start) {
+      continue;
+    }
+    kept[episodeId] = Math.min(time, now);
+    any = true;
+  }
+  return any ? kept : undefined;
 }
 
 /**
@@ -431,8 +601,80 @@ export function rankPodcastsByDistinctUsers(
     .slice(0, Math.max(0, Math.trunc(limit)));
 }
 
+/**
+ * Ranks episodes by how many distinct users listened to them after `windowStart`, from the
+ * episodes the listen records list.
+ *
+ * Only episodes with at least `minListeners` are ranked. Ties go to the newer episode, by its
+ * id, so the list does not reshuffle daily. The cap per podcast is applied later, where a
+ * dropped episode can still hand its place to the podcast's next one.
+ *
+ * A record under a denied podcast is not counted. Replaced podcasts need no mapping here: the
+ * portal denies each one, and their episodes belong to the old feed.
+ */
+export function rankEpisodesByDistinctUsers(
+  records: Iterable<AuditRecord>,
+  deniedPodcastIds: ReadonlySet<string>,
+  windowStart: Date,
+  minListeners: number,
+): RankedEpisode[] {
+  const start = windowStart.getTime();
+  // An episode can sit under two podcast ids in old data, so users are kept per podcast.
+  const usersByEpisode = new Map<string, Map<string, Set<string>>>();
+  for (const record of records) {
+    if (record.action !== "listen") {
+      continue;
+    }
+    const podcastId = canonicalPodcastId(record.podcast_id);
+    const uid = asId(record.user_guid);
+    const listed = record.episodes;
+    if (podcastId === null || uid === null || isDenied(podcastId, deniedPodcastIds)) {
+      continue;
+    }
+    if (listed === null || typeof listed !== "object" || Array.isArray(listed)) {
+      continue;
+    }
+    for (const [episodeId, value] of Object.entries(listed as Record<string, unknown>)) {
+      const time = parseDate(value)?.getTime();
+      if (episodeIndexIdOf(episodeId) === null || time === undefined || time <= start) {
+        continue;
+      }
+      let byPodcast = usersByEpisode.get(episodeId);
+      if (!byPodcast) {
+        byPodcast = new Map();
+        usersByEpisode.set(episodeId, byPodcast);
+      }
+      let users = byPodcast.get(podcastId);
+      if (!users) {
+        users = new Set();
+        byPodcast.set(podcastId, users);
+      }
+      users.add(uid);
+    }
+  }
+  const ranked: RankedEpisode[] = [];
+  for (const [episodeId, byPodcast] of usersByEpisode) {
+    const everyone = new Set<string>();
+    let podcastId = "";
+    let most = 0;
+    for (const [id, users] of byPodcast) {
+      users.forEach((uid) => everyone.add(uid));
+      if (users.size > most || (users.size === most && comparePodcastIds(id, podcastId) < 0)) {
+        podcastId = id;
+        most = users.size;
+      }
+    }
+    if (everyone.size >= minListeners) {
+      ranked.push({ episode_id: episodeId, podcast_id: podcastId, users: everyone.size });
+    }
+  }
+  return ranked.sort(
+    (a, b) => b.users - a.users || (episodeIndexIdOf(b.episode_id) ?? 0) - (episodeIndexIdOf(a.episode_id) ?? 0),
+  );
+}
+
 /** The deny list holds bare feed ids; other podcasts can only match their exact id. */
-function isDenied(podcastId: string, deniedPodcastIds: ReadonlySet<string>): boolean {
+export function isDenied(podcastId: string, deniedPodcastIds: ReadonlySet<string>): boolean {
   const indexId = podcastIndexIdOf(podcastId);
   return deniedPodcastIds.has(indexId !== null ? String(indexId) : podcastId);
 }
@@ -543,15 +785,35 @@ export function missingDocNumbers(docs: { exists: boolean }[]): number[] {
  * Retention stays at least a day past the window, or pruning would delete records still counted.
  */
 export function resolvePopularPodcastsSettings(settings: Partial<AppSettings> | undefined): PopularPodcastsSettings {
-  const positive = (value: unknown, fallback: number): number => {
-    const number = asNumber(value);
-    return number > 0 ? number : fallback;
-  };
   const defaults = DEFAULT_POPULAR_PODCASTS_SETTINGS;
   const windowDays = positive(settings?.popularPodcastsDays, defaults.windowDays);
   return {
     windowDays,
     retentionDays: Math.max(windowDays + 1, positive(settings?.popularPodcastsAuditRetentionDays, defaults.retentionDays)),
     listLength: Math.trunc(positive(settings?.numberOfPopularPodcastsToReturn, defaults.listLength)),
+  };
+}
+
+function positive(value: unknown, fallback: number): number {
+  const number = asNumber(value);
+  return number > 0 ? number : fallback;
+}
+
+/**
+ * Settings for the episode chart, with code defaults for absent or invalid fields.
+ *
+ * The window is held to the podcast rankings' window: the episode chart is counted from the
+ * listen records that window reads, so a longer one would silently count less than it says.
+ */
+export function resolvePopularEpisodesSettings(
+  settings: Partial<AppSettings> | undefined,
+  podcasts: PopularPodcastsSettings,
+): PopularEpisodesSettings {
+  const defaults = DEFAULT_POPULAR_EPISODES_SETTINGS;
+  return {
+    windowDays: Math.min(positive(settings?.popularEpisodesDays, defaults.windowDays), podcasts.windowDays),
+    minListeners: Math.trunc(positive(settings?.popularEpisodesMinListeners, defaults.minListeners)),
+    perPodcast: Math.trunc(positive(settings?.popularEpisodesPerPodcast, defaults.perPodcast)),
+    listLength: Math.trunc(positive(settings?.numberOfPopularEpisodesToReturn, defaults.listLength)),
   };
 }

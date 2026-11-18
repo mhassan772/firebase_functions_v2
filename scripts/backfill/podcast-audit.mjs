@@ -1,8 +1,9 @@
 /**
  * Seeds `podcast_audit` and `converted_podcast_audit` from the data users have already synced,
- * so the podcast rankings start full instead of filling over two months. popularPodcastsV1
- * only collects documents changed since its last run; this covers everything before that.
- * See docs/podcast-charts.md.
+ * so the podcast rankings and the episode chart start full instead of filling over weeks.
+ * popularPodcastsV1 only collects documents changed since its last run; this covers everything
+ * before that. Run it again after a change to what a record holds, such as the episodes a
+ * listen record lists, so every record has the new shape at once. See docs/podcast-charts.md.
  *
  * Two steps, so what gets written is reviewed first:
  *
@@ -11,7 +12,7 @@
  *       Dry run. Reads every podcast_subscriptions, converted_podcasts and episode_progress
  *       document, and writes the events it would set to
  *       backfill-podcast-audit-<project>-<time>.json, with totals and the top 20 of each
- *       ranking. Writes nothing to Firestore.
+ *       ranking and of the episode chart. Writes nothing to Firestore.
  *
  *   npm run backfill:podcast-audit -- --commit --from <file> --project <id> [--yes-stale]
  *       Writes the events in that file with set(), one document per user, podcast and action.
@@ -163,6 +164,18 @@ async function dryRun(args) {
     replacements,
   )
 
+  // Counted as popularPodcastsV1 counts them, before the cap per podcast and the titles are added.
+  const episodeSettings = audit.resolvePopularEpisodesSettings(stored, settings)
+  const listens = all.filter((e) => e.collection === audit.PODCAST_AUDIT_COLLECTION && e.data.action === 'listen')
+  const rankedEpisodes = audit.rankEpisodesByDistinctUsers(
+    listens.map((e) => e.data),
+    denied,
+    new Date(now.getTime() - episodeSettings.windowDays * DAY_MS),
+    episodeSettings.minListeners,
+  )
+  const top20Episodes = rankedEpisodes.slice(0, 20)
+  const listensWithEpisodes = listens.filter((e) => e.data.episodes).length
+
   const createdAt = now.toISOString()
   const file = `backfill-podcast-audit-${args.project}-${createdAt.replace(/[:.]/g, '-')}.json`
   const output = {
@@ -178,6 +191,7 @@ async function dryRun(args) {
     totals,
     top20Popular,
     top20Converted,
+    top20Episodes,
     skipped,
   }
   writeFileSync(file, JSON.stringify(output, null, 2))
@@ -190,6 +204,12 @@ async function dryRun(args) {
   console.table(top20Popular)
   console.log('Top 20 converted:')
   console.table(top20Converted)
+  console.log(
+    `Episode chart: ${episodeSettings.windowDays} days, at least ${episodeSettings.minListeners} listeners. `
+    + `${listensWithEpisodes} of ${listens.length} listen records list episodes; ${rankedEpisodes.length} episodes qualify.`,
+  )
+  console.log('Top 20 episodes (before the cap per podcast):')
+  console.table(top20Episodes)
   console.log(`\nWrote ${file}. Nothing was written to Firestore.`)
   console.log(`To write these events: npm run backfill:podcast-audit -- --commit --from ${file} --project ${args.project}`)
 }
