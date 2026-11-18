@@ -2,8 +2,14 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { Timestamp } = require("firebase-admin/firestore");
 const {
+  BULK_MARK_GROUP_SIZE,
+  MAX_EPISODES_PER_RECORD,
   auditDocId,
   canonicalPodcastId,
+  episodeIndexIdOf,
+  isEpisodeListener,
+  rankEpisodesByDistinctUsers,
+  resolvePopularEpisodesSettings,
   podcastIndexIdOf,
   changedSince,
   collectChangedEvents,
@@ -506,4 +512,141 @@ test("settings fall back to defaults and retention stays past the window", () =>
     }),
     { windowDays: 40, retentionDays: 41, listLength: 12 },
   );
+});
+
+test("an episode listener is five minutes in, or at the end of a shorter episode", () => {
+  assert.equal(isEpisodeListener(300, 3600, false), true);
+  assert.equal(isEpisodeListener(299, 3600, false), false);
+  assert.equal(isEpisodeListener(118, 120, false), true, "finished, within the app's two seconds");
+  assert.equal(isEpisodeListener(117, 120, false), false);
+  assert.equal(isEpisodeListener(200, 0, false), false, "an unknown duration cannot be finished");
+  assert.equal(isEpisodeListener(0, 0, false), false);
+  assert.equal(isEpisodeListener(900, 3600, true), false, "deleted");
+});
+
+test("only the app's own episode ids are counted", () => {
+  assert.equal(episodeIndexIdOf("e-63063500232"), 63063500232);
+  for (const bad of ["63063500232", "e-", "e-12x", "p-12", "e-0", "", null, undefined, 12]) {
+    assert.equal(episodeIndexIdOf(bad), null, String(bad));
+  }
+});
+
+test("a listen record lists the episodes the user is a listener of, with their latest date", () => {
+  const result = listenEventsFromDoc("u1", {
+    episodes: [
+      episode("e-11", { positionInSeconds: 900, updatedAt: Timestamp.fromDate(ago(3 * DAY)) }),
+      // The same episode twice keeps the later date.
+      episode("e-11", { positionInSeconds: 900, updatedAt: Timestamp.fromDate(ago(DAY)) }),
+      // Played, so it dates the podcast, but not for long enough to count as a listener.
+      episode("e-12", { positionInSeconds: 40, updatedAt: Timestamp.fromDate(ago(HOUR)) }),
+      // Finished short episode.
+      episode("e-13", { positionInSeconds: 90, duration: 91, updatedAt: Timestamp.fromDate(ago(2 * DAY)) }),
+      // Not an episode id the app can open from the chart.
+      episode("legacy-14", { positionInSeconds: 900 }),
+      episode("e-15", { positionInSeconds: 900, deleted: true }),
+      // Another podcast with nothing that counts: its record carries no list at all.
+      episode("e-21", { podcastId: "p-200", positionInSeconds: 10 }),
+    ],
+  });
+  const byId = Object.fromEntries(result.events.map((event) => [event.id, event.data]));
+  assert.deepEqual(byId["listen_u1_p-100"].episodes, { "e-11": ago(DAY).getTime(), "e-13": ago(2 * DAY).getTime() });
+  assert.equal(byId["listen_u1_p-100"].timestamp.getTime(), ago(HOUR).getTime());
+  assert.equal("episodes" in byId["listen_u1_p-200"], false);
+  // The dry-run file is JSON: the list must survive it unchanged.
+  assert.deepEqual(JSON.parse(JSON.stringify(byId["listen_u1_p-100"].episodes)), byId["listen_u1_p-100"].episodes);
+});
+
+test("a listen record keeps only its latest episodes", () => {
+  const many = Array.from({ length: MAX_EPISODES_PER_RECORD + 5 }, (_, i) =>
+    episode(`e-${i + 1}`, { positionInSeconds: 900, updatedAt: Timestamp.fromDate(ago((i + 1) * HOUR)) }),
+  );
+  const [event] = listenEventsFromDoc("u1", { episodes: many }).events;
+  const kept = Object.keys(event.data.episodes);
+  assert.equal(kept.length, MAX_EPISODES_PER_RECORD);
+  assert.equal(kept.includes("e-1"), true);
+  assert.equal(kept.includes(`e-${MAX_EPISODES_PER_RECORD + 1}`), false, "the oldest are left out");
+});
+
+test("retention holds the listed episodes to the same limits as the record", () => {
+  const listen = (id, timestamp, episodes) => ({
+    collection: "podcast_audit",
+    id,
+    data: { podcast_id: "p-1", user_guid: "u1", action: "listen", timestamp, episodes },
+  });
+  const events = [
+    listen("a", ago(HOUR), { "e-1": ago(70 * DAY).getTime(), "e-2": ago(2 * DAY).getTime(), "e-3": ago(-DAY).getTime() }),
+    listen("b", ago(HOUR), { "e-4": ago(80 * DAY).getTime() }),
+    listen("c", ago(HOUR), "garbage"),
+  ];
+  const kept = withinRetention(events, NOW, 65);
+  assert.deepEqual(kept[0].data.episodes, { "e-2": ago(2 * DAY).getTime(), "e-3": NOW.getTime() });
+  assert.equal("episodes" in kept[1].data, false, "no episode left: the field is dropped");
+  assert.equal("episodes" in kept[2].data, false);
+  assert.deepEqual(Object.keys(events[0].data.episodes), ["e-1", "e-2", "e-3"], "the input is not changed");
+});
+
+test("episodes are ranked by distinct listeners inside the window", () => {
+  const listen = (uid, podcastId, episodes, action = "listen") => ({ user_guid: uid, podcast_id: podcastId, action, episodes });
+  const recent = ago(2 * DAY).getTime();
+  const records = [
+    listen("u1", "p-1", { "e-10": recent, "e-11": recent }),
+    listen("u2", "p-1", { "e-10": Timestamp.fromDate(ago(DAY)), "e-11": ago(40 * DAY).getTime() }),
+    listen("u3", "p-1", { "e-10": recent }),
+    // The same user under a second, older podcast id for the same episode counts once.
+    listen("u3", "p-9", { "e-10": recent }),
+    // Two episodes tied on listeners: the newer id leads.
+    listen("u1", "p-2", { "e-20": recent, "e-25": recent }),
+    listen("u2", "p-2", { "e-20": recent, "e-25": recent }),
+    // Denied podcast, a follow record, a record with no list and unreadable entries are ignored.
+    listen("u1", "p-3", { "e-30": recent }),
+    listen("u2", "p-3", { "e-30": recent }),
+    listen("u4", "p-1", { "e-10": recent }, "follow"),
+    listen("u5", "p-1", undefined),
+    listen("u6", "p-1", { "e-10": "garbage", "legacy": recent }),
+    listen("u7", "p-1", ["e-10"]),
+  ];
+  const ranked = rankEpisodesByDistinctUsers(records, new Set(["3"]), ago(30 * DAY), 2);
+  assert.deepEqual(ranked, [
+    { episode_id: "e-10", podcast_id: "p-1", users: 3 },
+    { episode_id: "e-25", podcast_id: "p-2", users: 2 },
+    { episode_id: "e-20", podcast_id: "p-2", users: 2 },
+  ]);
+  assert.deepEqual(
+    rankEpisodesByDistinctUsers(records, new Set(), ago(30 * DAY), 1).find((entry) => entry.episode_id === "e-11"),
+    { episode_id: "e-11", podcast_id: "p-1", users: 1 },
+    "a listen older than the window is not counted",
+  );
+});
+
+test("episode chart settings fall back to defaults and stay inside the podcast window", () => {
+  assert.deepEqual(resolvePopularEpisodesSettings(undefined, SETTINGS), {
+    windowDays: 30,
+    minListeners: 10,
+    perPodcast: 2,
+    listLength: 100,
+  });
+  assert.deepEqual(
+    resolvePopularEpisodesSettings(
+      { popularEpisodesDays: 90, popularEpisodesMinListeners: 3, popularEpisodesPerPodcast: 1, numberOfPopularEpisodesToReturn: 40 },
+      SETTINGS,
+    ),
+    { windowDays: 60, minListeners: 3, perPodcast: 1, listLength: 40 },
+  );
+});
+
+test("episodes marked as heard together date the podcast but are not listed as listened", () => {
+  const markedAt = Timestamp.fromDate(ago(HOUR));
+  const marked = Array.from({ length: BULK_MARK_GROUP_SIZE }, (_, i) =>
+    episode(`e-${i + 1}`, { positionInSeconds: 3600, updatedAt: markedAt }),
+  );
+  const result = listenEventsFromDoc("u1", {
+    episodes: [...marked, episode("e-50", { positionInSeconds: 900, updatedAt: Timestamp.fromDate(ago(2 * DAY)) })],
+  });
+  const [event] = result.events;
+  assert.equal(event.data.timestamp.getTime(), ago(HOUR).getTime(), "the podcast is still dated by the mark");
+  assert.deepEqual(event.data.episodes, { "e-50": ago(2 * DAY).getTime() });
+
+  // One fewer in the same second is ordinary syncing, and counts.
+  const few = listenEventsFromDoc("u1", { episodes: marked.slice(1) }).events[0];
+  assert.equal(Object.keys(few.data.episodes).length, BULK_MARK_GROUP_SIZE - 1);
 });
