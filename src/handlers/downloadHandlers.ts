@@ -69,12 +69,13 @@ export async function handleGetUrls(
   const anonymous = user.providerData.length === 0;
   const createdAtMs = user.metadata.creationTime ? Date.parse(user.metadata.creationTime) : NaN;
   const identity = {
+    uid: authId,
     anonymous,
     createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : null,
     premium: await isPremiumAccount(authId, nowMs),
     attested: policyContext.attested,
   };
-  const { tier, attested, allowance } = allowanceFor(identity, policy, nowMs);
+  const { tier, attested, allowance, override } = allowanceFor(identity, policy, nowMs);
 
   const result = await runGrantTransaction({
     uid: authId,
@@ -91,6 +92,8 @@ export async function handleGetUrls(
     uid: authId,
     tier,
     attested,
+    // Present only for an account named in `accountAllowances`, whose tier did not set its limit.
+    ...(override ? { override } : {}),
     anonymous,
     build: request.build_number,
     enforce: policy.enforce,

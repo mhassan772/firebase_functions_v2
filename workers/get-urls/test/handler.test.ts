@@ -744,5 +744,109 @@ describe("handleGetUrls", () => {
       expect(status).toBe(400);
       expect(body.message).toBe("At most 1 books per request.");
     });
+
+    describe("with named accounts", () => {
+      const named = { accountAllowances: { "user-1": { books: 2, samples: 2 } } };
+      const request = { books: [streamA, streamB], platform: "android", build_number: "616" };
+
+      /** The `getUrls.allowance` lines logged so far. */
+      function allowanceLogs(spy: { mock: { calls: unknown[][] } }) {
+        return spy.mock.calls
+          .map(([line]) => JSON.parse(String(line)))
+          .filter((line) => line.event === "getUrls.allowance");
+      }
+
+      it("issues a named account past its tier, attested or not, and logs the override", async () => {
+        for (const attested of [false, true]) {
+          google.docs = {};
+          google.commits = [];
+          resetPolicyCache();
+          seedPolicy(named);
+          await useFreeAccount();
+          const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+          const { status, body } = await call(
+            request,
+            attested ? { appCheck: await signAppCheckToken(env) } : {}
+          );
+
+          expect(status).toBe(200);
+          expect(Object.keys(body.data.bookA)).toEqual(["recordings", "expiresAt"]);
+          expect(body.data.bookB.recordings[0].url).toContain("verify=");
+          expect(written(0)).toEqual([
+            "url_grants/user-1",
+            "url_grants/user-1/books/bookA",
+            "url_grants/user-1/books/bookB",
+          ]);
+          expect(doc("url_grants/user-1")).toMatchObject({ anonymous: false, recentBooksCount: 2 });
+          expect(allowanceLogs(log)).toEqual([
+            expect.objectContaining({ uid: "user-1", tier: "free", attested, override: true, granted: 2 }),
+          ]);
+          log.mockRestore();
+        }
+      });
+
+      it("refuses a named account at its own limit", async () => {
+        seedPolicy({ accountAllowances: { "user-1": { books: 1, samples: 1 } }, unattested: { premium: { books: 5 } } });
+        await useFreeAccount();
+        google.docs!["subscription_master/user-1"] = encodeFields({
+          active: true,
+          expiresAt: new FirestoreTimestamp(NOW.getTime() + DAY_MS),
+        });
+
+        const { status, body } = await call(request);
+
+        expect(status).toBe(200);
+        expect(body.data.bookB).toEqual({ error: 609, retryAfterSeconds: 86400, allowance: 1, used: 1, kind: "books" });
+      });
+
+      it("answers an account that is not named exactly as it does with no map", async () => {
+        const run = async (overrides: Record<string, EncodableValue>) => {
+          google.docs = {};
+          google.commits = [];
+          resetPolicyCache();
+          seedPolicy(overrides);
+          await useFreeAccount();
+          const log = vi.spyOn(console, "log").mockImplementation(() => {});
+          const answer = await call(request);
+          const logs = allowanceLogs(log);
+          log.mockRestore();
+          // The transaction id is the fake's own counter; the writes are what must match.
+          return { answer, logs, writes: google.commits.map((commit) => commit.writes) };
+        };
+
+        const withMap = await run({ accountAllowances: { "qa-account": { books: 200, samples: 200 } } });
+        const withoutMap = await run({});
+
+        expect(JSON.stringify(withMap.answer)).toBe(JSON.stringify(withoutMap.answer));
+        expect(withMap.writes).toHaveLength(1);
+        expect(withMap.writes).toEqual(withoutMap.writes);
+        expect(withMap.logs).toEqual(withoutMap.logs);
+        expect(withMap.logs[0]).not.toHaveProperty("override");
+        expect(withMap.answer.body.data.bookB).toMatchObject({ error: 609, allowance: 1 });
+      });
+
+      it("drops a malformed entry and keeps the account on its tier", async () => {
+        seedPolicy({ accountAllowances: { "user-1": { books: "200", samples: 200 } } });
+        await useFreeAccount();
+
+        const { body } = await call(request);
+
+        expect(body.data.bookB).toMatchObject({ error: 609, allowance: 1 });
+      });
+
+      it("keeps a named guest on the guest allowance", async () => {
+        seedPolicy(named);
+        await useGuest();
+        const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+        const { body } = await call({ ...request, deviceId: "d1" });
+
+        expect(body.data.bookB).toEqual({ error: 609, retryAfterSeconds: 86400, allowance: 1, used: 1, kind: "books" });
+        expect(doc("url_grants_devices/d1").recentBooksCount).toBe(1);
+        expect(allowanceLogs(log)[0]).not.toHaveProperty("override");
+        log.mockRestore();
+      });
+    });
   });
 });

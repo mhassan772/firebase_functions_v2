@@ -305,3 +305,111 @@ test("the unsigned response carries no extra qualities", async () => {
   assert.equal(response.data.b1.recordings[0].url, `${DOMAIN}/b1/64/64_1.opus`);
   assert.equal("extraUrls" in response.data.b1, false);
 });
+
+// Named accounts: `urlPolicy.accountAllowances`.
+
+const functions = require("firebase-functions");
+
+/** Runs [body] and returns the `getUrls.allowance` lines it logged. */
+async function allowanceLogs(t, body) {
+  const info = t.mock.method(functions.logger, "info", () => {});
+  await body();
+  return info.mock.calls.map((call) => call.arguments[0]).filter((line) => line?.event === "getUrls.allowance");
+}
+
+const NAMED_POLICY = { ...POLICY, accountAllowances: { "user-1": { books: 3, samples: 3 } } };
+const OTHER_NAMED_POLICY = { ...POLICY, accountAllowances: { "qa-account": { books: 3, samples: 3 } } };
+
+test("a named account is issued past its tier, attested or not, and the log says so", async (t) => {
+  for (const attested of [false, true]) {
+    seed();
+    let response;
+    const logs = await allowanceLogs(t, async () => {
+      response = await handleGetUrls(
+        request([book("b1"), book("b2"), book("b3")]),
+        "user-1",
+        DOMAIN,
+        context(NAMED_POLICY, attested)
+      );
+    });
+    t.mock.restoreAll();
+
+    assert.equal(response.code, 600);
+    for (const guid of ["b1", "b2", "b3"]) {
+      assert.deepEqual(Object.keys(response.data[guid]), ["recordings", "expiresAt"]);
+      assert.match(response.data[guid].recordings[0].url, /&verify=/);
+    }
+    assert.equal(store.get("url_grants/user-1").recentBooksCount, 3);
+    assert.equal(store.get("url_grants/user-1").anonymous, false);
+    assert.ok(store.has("url_grants/user-1/books/b3"));
+
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].override, true);
+    assert.equal(logs[0].tier, "free");
+    assert.equal(logs[0].attested, attested);
+    assert.equal(logs[0].granted, 3);
+  }
+});
+
+test("a named account is refused at its own limit, in the usual refusal shape", async () => {
+  seed();
+  store.set("books/b4", { name: "b4" });
+  store.set("book_recordings/rec-b4", {
+    book_guid: "b4",
+    recordings: { 1: { name: "Part 1", duration: 10, url_list: { "64kb_url": "/b4/64/1.opus" } } },
+  });
+  const response = await handleGetUrls(
+    request([book("b1"), book("b2"), book("b3"), book("b4")]),
+    "user-1",
+    DOMAIN,
+    context(NAMED_POLICY)
+  );
+  assert.deepEqual(response.data.b4, { error: 609, retryAfterSeconds: 86400, allowance: 3, used: 3, kind: "books" });
+  assert.equal(store.get("url_grants/user-1").recentBooksCount, 3);
+});
+
+test("an account that is not named gets the same response, ledger and log with or without the map", async (t) => {
+  const run = async (policy, attested) => {
+    seed();
+    let response;
+    const logs = await allowanceLogs(t, async () => {
+      response = await handleGetUrls(
+        request([book("b1"), book("b2"), book("b3")]),
+        "user-1",
+        DOMAIN,
+        context(policy, attested)
+      );
+    });
+    t.mock.restoreAll();
+    return { response, logs, documents: [...store.entries()] };
+  };
+
+  for (const attested of [false, true]) {
+    const withMap = await run(OTHER_NAMED_POLICY, attested);
+    const withoutMap = await run(POLICY, attested);
+    assert.equal(JSON.stringify(withMap.response), JSON.stringify(withoutMap.response));
+    assert.deepEqual(withMap.documents, withoutMap.documents);
+    assert.deepEqual(withMap.logs, withoutMap.logs);
+    assert.equal("override" in withMap.logs[0], false);
+    assert.equal(withMap.response.data.b3.allowance, attested ? 2 : 1);
+  }
+});
+
+test("a named guest keeps the guest allowance", async (t) => {
+  seed();
+  users.set("user-1", { ...users.get("user-1"), providerData: [] });
+  const policy = { ...NAMED_POLICY, unattested: { guest: { books: 1, samples: 1 } } };
+  let response;
+  const logs = await allowanceLogs(t, async () => {
+    response = await handleGetUrls(
+      { ...request([book("b1"), book("b2")]), deviceId: "d1" },
+      "user-1",
+      DOMAIN,
+      context(policy)
+    );
+  });
+  assert.deepEqual(response.data.b2, { error: 609, retryAfterSeconds: 86400, allowance: 1, used: 1, kind: "books" });
+  assert.equal(store.get("url_grants_devices/d1").recentBooksCount, 1);
+  assert.equal(logs[0].tier, "guest");
+  assert.equal("override" in logs[0], false);
+});

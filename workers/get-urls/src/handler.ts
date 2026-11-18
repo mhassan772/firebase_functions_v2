@@ -155,12 +155,13 @@ export async function handleGetUrls(request: Request, env: Env): Promise<Respons
     const nowMs = Date.now();
     const anonymous = signInProvider === "anonymous";
     const identity = {
+      uid,
       anonymous,
       createdAtMs: account.createdAtMs,
       premium: masterSaysPremium(master, nowMs),
       attested,
     };
-    const { tier, attested: attestedTier, allowance } = allowanceFor(identity, policy, nowMs);
+    const { tier, attested: attestedTier, allowance, override } = allowanceFor(identity, policy, nowMs);
 
     const result = await runGrantTransaction(env, {
       uid,
@@ -178,6 +179,8 @@ export async function handleGetUrls(request: Request, env: Env): Promise<Respons
         uid,
         tier,
         attested: attestedTier,
+        // Present only for an account named in `accountAllowances`, whose tier did not set its limit.
+        ...(override ? { override } : {}),
         anonymous,
         build: getUrlsRequest.build_number,
         enforce: policy.enforce,

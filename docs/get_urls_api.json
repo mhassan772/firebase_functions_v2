@@ -297,6 +297,7 @@
       "good-storage.b-cdn.net": ["token", "expires"],
       "note": "Send URLs unchanged; the signature covers the path, so a URL cannot be rewritten to another quality"
     },
-    "samples": "A sample request returns chapter 1 only"
+    "samples": "A sample request returns chapter 1 only",
+    "namedAccounts": "urlPolicy.accountAllowances maps a Firebase uid to { books, samples } (stored numbers, at most 1000); the entry replaces the tier's allowance for that account, attested or not. An anonymous account is never raised. Responses keep the same shape"
   }
 }

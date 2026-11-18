@@ -405,6 +405,20 @@ When the request holds a single book and it is refused, the response is HTTP 400
 |------|-------------|---------|-------------|
 | 609 | 400 | `allowance-exhausted` | Single-book request refused by the allowance |
 
+### Named accounts
+
+`urlPolicy.accountAllowances` gives a named account its own allowance, for an account such as the release QA one that opens many books in a day. It maps a Firebase uid to both numbers:
+
+```json
+"accountAllowances": { "<uid>": { "books": 200, "samples": 200 } }
+```
+
+- **Effect**: the entry replaces the tier's numbers for that account, attested or not, also when it is lower. The ledger, `enforce`, `minBuild`, the request cap and the responses are unchanged.
+- **Numbers**: both must be stored as numbers. An entry with a missing, negative or text number is ignored and the account keeps its tier. A number above 1000 counts as 1000.
+- **Guests**: an anonymous account is never raised, because guests share their device's list.
+- **Log**: the `getUrls.allowance` line of a named account carries `override: true`.
+- **Timing**: an edit applies within a minute, with no deploy.
+
 ### Links under the policy
 
 - **Expiry**: `expiresAt` is the real expiry of the links, 7 days after the request. After it the CDN refuses them; request new ones.
