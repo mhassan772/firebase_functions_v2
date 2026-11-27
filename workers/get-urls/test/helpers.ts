@@ -108,7 +108,13 @@ export interface FakeGoogle {
   appCheckKeys?: JWK[];
   users: Record<
     string,
-    { emailVerified?: boolean; disabled?: boolean; validSince?: string; createdAt?: string }
+    {
+      emailVerified?: boolean;
+      providerUserInfo?: { providerId: string }[];
+      disabled?: boolean;
+      validSince?: string;
+      createdAt?: string;
+    }
   >;
   books: Record<string, FirestoreFields>;
   /** Every other document, keyed by its path after `.../documents/`. */

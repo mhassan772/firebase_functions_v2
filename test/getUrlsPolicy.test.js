@@ -413,3 +413,29 @@ test("a named guest keeps the guest allowance", async (t) => {
   assert.equal(logs[0].tier, "guest");
   assert.equal("override" in logs[0], false);
 });
+
+test("a download needs a verified email on an account that only has a password", async () => {
+  seed();
+  users.set("user-1", { ...users.get("user-1"), emailVerified: false });
+  await assert.rejects(
+    handleGetUrls(request([book("b1", "download")]), "user-1", DOMAIN, context(null)),
+    (error) => {
+      assert.ok(error instanceof GetUrlsError);
+      assert.deepEqual(error.body, { code: 608, message: "email-not-verified" });
+      return true;
+    }
+  );
+});
+
+for (const providerId of ["apple.com", "google.com"]) {
+  test(`a ${providerId} account downloads with an unverified password, as an email change leaves it`, async () => {
+    seed();
+    users.set("user-1", {
+      ...users.get("user-1"),
+      emailVerified: false,
+      providerData: [{ providerId }, { providerId: "password" }],
+    });
+    const response = await handleGetUrls(request([book("b1", "download")]), "user-1", DOMAIN, context(null));
+    assert.equal(response.data.b1.recordings[0].url, `${DOMAIN}/b1/64/1.opus`);
+  });
+}

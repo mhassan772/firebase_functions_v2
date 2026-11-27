@@ -283,6 +283,35 @@ describe("handleGetUrls", () => {
     expect(body).toEqual({ code: 608, message: "email-not-verified" });
   });
 
+  for (const providerId of ["apple.com", "google.com"]) {
+    it(`downloads for a ${providerId} account with an unverified password, as an email change leaves it`, async () => {
+      google.users["user-1"] = {
+        emailVerified: false,
+        providerUserInfo: [{ providerId }, { providerId: "password" }],
+      };
+
+      const { status, body } = await call({
+        books: [{ bookGuid: "bookB", quality: 128, reason: "download" }],
+        platform: "android",
+      });
+
+      expect(status).toBe(200);
+      expect(body.data.bookB.recordings).toHaveLength(1);
+    });
+  }
+
+  it("answers 608 for a download by an unverified account that only has a password", async () => {
+    google.users["user-1"] = { emailVerified: false, providerUserInfo: [{ providerId: "password" }] };
+
+    const { status, body } = await call({
+      books: [{ bookGuid: "bookB", quality: 128, reason: "download" }],
+      platform: "android",
+    });
+
+    expect(status).toBe(400);
+    expect(body).toEqual({ code: 608, message: "email-not-verified" });
+  });
+
   it("answers 401 for a disabled account", async () => {
     google.users["user-1"] = { emailVerified: true, disabled: true };
 

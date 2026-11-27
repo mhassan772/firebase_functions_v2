@@ -114,6 +114,19 @@ export function allowsUnverifiedEmail(books: { reason?: string }[]): boolean {
   return books.every((book) => book.reason !== "download");
 }
 
+/**
+ * Whether an account's email counts as verified for a download.
+ *
+ * Google and Apple vouch for the address themselves. An email change gives such an account a
+ * password under its current, possibly hidden, address before the new one is confirmed, which
+ * leaves the email unverified until the link is tapped; the app lets that account in, so the
+ * download must not be refused either. The app links Google or Apple only to a guest's
+ * anonymous account, so this pair comes from that change alone.
+ */
+export function hasVerifiedEmail(emailVerified: boolean, providerIds: readonly string[]): boolean {
+  return emailVerified || providerIds.some((id) => id === "google.com" || id === "apple.com");
+}
+
 /** Returns the 400 body for an invalid request, or null when the request is valid. */
 export function validateGetUrlsRequest(
   books: BookItem[] | undefined,
