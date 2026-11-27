@@ -155,7 +155,7 @@ Content-Type: application/json
 | 603 | 403 | `unauthorized` | NoAuth endpoint called when `isNoAuthAllowed` is false |
 | 604 | 400 | `not-found-quality` | Requested quality not available for recording |
 | 605 | 400 | `not-found-recordings` | No recordings found for the book |
-| 608 | 400 | `email-not-verified` | User's email is not verified |
+| 608 | 400 | `email-not-verified` | A download for an account whose email is not verified and that has no Google or Apple sign-in |
 
 ### Error Examples
 
@@ -448,4 +448,4 @@ A stream may ask for lower qualities along with its own, so it can step down on 
 
 3. **Nothing is recorded**: The endpoint only reads Firestore. Book popularity comes from listening time, as described in `docs/book-chart.md`.
 
-4. **Email Verification**: Users must have a verified email to use this endpoint. Unverified users receive error code 608.
+4. **Email Verification**: A download needs a verified email, or a Google or Apple sign-in on the account, which vouches for the address; otherwise it gets error code 608. Streams and samples never need one.
