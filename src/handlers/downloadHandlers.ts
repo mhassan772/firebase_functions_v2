@@ -4,6 +4,7 @@ import { admin } from "../config/admin";
 import { GetUrlsRequest, GetUrlsResponse, Recording, Settings } from "../types";
 import {
   allowsUnverifiedEmail,
+  hasVerifiedEmail,
   assertSourcesComplete,
   BookSource,
   buildGroupedResponse,
@@ -113,7 +114,8 @@ async function verifyUserEmail(authId: string, request: GetUrlsRequest): Promise
   try {
     const user = await admin.auth().getUser(authId);
     // Listening comes before the account is in force; only a download waits on the verified email.
-    if (!user.emailVerified && !allowsUnverifiedEmail(request.books)) {
+    const providerIds = user.providerData.map((info) => info.providerId);
+    if (!hasVerifiedEmail(user.emailVerified, providerIds) && !allowsUnverifiedEmail(request.books)) {
       throw emailNotVerifiedError();
     }
     return user;

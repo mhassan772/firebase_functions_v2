@@ -1,5 +1,6 @@
 import {
   allowsUnverifiedEmail,
+  hasVerifiedEmail,
   ApiErrorBody,
   assertSourcesComplete,
   BookSource,
@@ -133,7 +134,10 @@ export async function handleGetUrls(request: Request, env: Env): Promise<Respons
       return json(401, { code: 401, message: "Authentication failed: token was revoked." });
     }
     // Listening comes before the account is in force; only a download waits on the verified email.
-    if (!account.emailVerified && !allowsUnverifiedEmail(getUrlsRequest.books)) {
+    if (
+      !hasVerifiedEmail(account.emailVerified, account.providerIds) &&
+      !allowsUnverifiedEmail(getUrlsRequest.books)
+    ) {
       throw emailNotVerifiedError();
     }
 
