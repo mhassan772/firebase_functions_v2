@@ -24,6 +24,7 @@ export { sendWebBillingEmail } from "./functions/webSubscriptions/sendWebBilling
 export { urlPolicyDigest } from "./functions/urlPolicy/urlPolicyDigest";
 export { admin_upload_to_S3 } from "./functions/admin/uploadToS3";
 export { adminBlurCover } from "./functions/admin/adminBlurCover";
+export { adminPodcastRemovals } from "./functions/admin/adminPodcastRemovals";
 export { review } from "./functions/reviews/review";
 export { reviewNoAuth } from "./functions/reviews/reviewNoAuth";
 export { like } from "./functions/reviews/like";
