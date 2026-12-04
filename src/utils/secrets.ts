@@ -17,12 +17,21 @@ export async function getSecret(secretName: string): Promise<string> {
   return payload instanceof Buffer ? payload.toString('utf8') : payload.toString();
 }
 
-export async function getSecretSSM(parameterName: string): Promise<string> {
+/**
+ * An SSM parameter, read with the functions' AWS keys.
+ *
+ * `region` defaults to the books' region; `decrypt` is needed for a SecureString, such as the
+ * podcast API's parameters in eu-central-1.
+ */
+export async function getSecretSSM(
+  parameterName: string,
+  options: { region?: string; decrypt?: boolean } = {}
+): Promise<string> {
   const access_key_id = await getSecret("aws_access_key_id");
   const secret_access_key = await getSecret("aws_secret_access_key");
 
   const ssmClient = new SSMClient({
-    region: AWS_REGION,
+    region: options.region ?? AWS_REGION,
     credentials: {
       accessKeyId: access_key_id,
       secretAccessKey: secret_access_key,
@@ -31,6 +40,7 @@ export async function getSecretSSM(parameterName: string): Promise<string> {
 
   const command = new GetParameterCommand({
     Name: parameterName,
+    WithDecryption: options.decrypt === true,
   });
 
   const response = await ssmClient.send(command);

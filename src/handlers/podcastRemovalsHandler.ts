@@ -1,11 +1,15 @@
 import * as functions from "firebase-functions";
 import { PORTAL_ADMIN_ROLE, requirePortalRole } from "../utils/adminRole";
-import { getSecret } from "../utils/secrets";
+import { getSecretSSM } from "../utils/secrets";
 
 /** The podcast API on AWS; the app reads the same address from remote config (`podcast_api_url`). */
 export const PODCAST_API_URL = "https://podcasts.mantooq.com";
-/** Secret Manager name of the podcast API's `ADMIN_TOKEN`, which never reaches the browser. */
-export const PODCAST_API_ADMIN_TOKEN_SECRET = "podcast_api_admin_token";
+/**
+ * The podcast API's `ADMIN_TOKEN`, read from the SSM parameter the server itself loads it from,
+ * so there is one copy to rotate. It never reaches the browser.
+ */
+export const PODCAST_API_ADMIN_TOKEN_PARAMETER = "/mantooq/podcast-api/admin_token";
+export const PODCAST_API_SSM_REGION = "eu-central-1";
 export const PODCAST_API_TIMEOUT_MS = 50_000;
 /**
  * The undo restores feed by feed with two small queries per episode, so a
@@ -50,7 +54,7 @@ export function parsePodcastRemovalsRequest(data: unknown): PodcastRemovalsReque
  *
  * Those routes take a shared admin token, which cannot ship in the portal's
  * bundle, so this callable checks the caller's portal role and forwards the
- * request with the token from Secret Manager. `list` answers the summary and
+ * request with the token from the server's own SSM parameter. `list` answers the summary and
  * the counts from `/v1/admin/stats`; `feed` one show's episodes; `restore` is
  * the emergency undo, which also switches removals off.
  */
@@ -109,7 +113,7 @@ export const handleAdminPodcastRemovals = createPodcastRemovalsHandler({
     await requirePortalRole(uid, role);
   },
   adminToken: () => {
-    cachedToken ??= getSecret(PODCAST_API_ADMIN_TOKEN_SECRET).catch((error) => {
+    cachedToken ??= getSecretSSM(PODCAST_API_ADMIN_TOKEN_PARAMETER, { region: PODCAST_API_SSM_REGION, decrypt: true }).catch((error) => {
       cachedToken = null;
       throw error;
     });
