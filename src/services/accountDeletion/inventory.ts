@@ -45,11 +45,6 @@ export const UID_KEYED_COLLECTIONS = [
   "url_grants",
   "users_my_mantooq",
   "user_store_country",
-  "re_banned_users",
-  // The older shape of likes and flags, nested under the uid, which has no user_guid field for
-  // the query below. The flat shape is in FIELD_KEYED_COLLECTIONS.
-  "re_user_liked_comments",
-  "re_user_flagged_comments",
 ] as const;
 
 /**
@@ -64,9 +59,6 @@ export const FIELD_KEYED_COLLECTIONS: readonly { collection: string; field: stri
   { collection: "podcast_listeners", field: "user_guid" },
   { collection: "podcast_audit", field: "user_guid" },
   { collection: "converted_podcast_audit", field: "user_guid" },
-  { collection: "re_review_content", field: "user_guid" },
-  { collection: "re_user_liked_comments", field: "user_guid" },
-  { collection: "re_user_flagged_comments", field: "user_guid" },
   { collection: "reporting_issues", field: "user_guid" },
   { collection: "auto_reported_issues", field: "userId" },
   { collection: "shared_collections", field: "ownerUid" },

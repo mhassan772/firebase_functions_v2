@@ -565,20 +565,6 @@ service cloud.firestore {
         && !exists(/databases/$(database)/documents/users_adminv2/$(userId))
         && existsAfter(/databases/$(database)/documents/users_adminv2/$(userId));
     }
-    match /re_user_liked_comments/{userId}/{book_guid}/{commenter_guid} {
-      allow read: if request.auth != null && request.auth.uid == userId;
-    }		
-    match /re_user_flagged_comments/{userId}/{book_guid}/{commenter_guid} {
-      allow read: if request.auth != null && request.auth.uid == userId;
-    }	    
-    
-    
-    match /re_review_book/{book_guid} {
-      allow read: if request.auth != null ;
-    }
-    match /re_review_content/{comment_id} {
-      allow read: if request.auth != null ;
-    }
     match /authors/{author} {
       allow read: if true;
       allow write, delete: if hasPortalRole('content-manager');

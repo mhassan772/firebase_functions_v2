@@ -112,9 +112,6 @@ async function seedAccount(uid, email, sharedDevice) {
   await set(`user_books/${uid}/user_books_chunk/0`, { books: [] });
   await set(`url_grants/${uid}/books/guid-1`, { kind: "books" });
   await set(`routine_activity/${uid}/days/2026-11-01/entries/e1`, { n: 1 });
-  // The older likes and flags, nested under the uid with no user_guid field.
-  await set(`re_user_liked_comments/${uid}/book-1/commenter-1`, { liked: true });
-  await set(`re_user_flagged_comments/${uid}/book-1/commenter-1`, { flagged: true });
   await db().doc(`url_grants/${uid}`).set({ devices: { [sharedDevice]: at, [`solo-${uid}`]: at } }, { merge: true });
   // A device only this account used: the device's own allowance stays, the account leaves it.
   await db().doc(`url_grants_devices/solo-${uid}`).set({ guestUids: { [uid]: at }, guestUidsCount: 1, recentBooks: [] });
@@ -218,19 +215,12 @@ describe("purgeAccount", () => {
     const after = await dumpAll();
     for (const path of a.own) assert.equal(after.has(path), false, `${path} remains`);
     for (const path of [
-      `re_banned_users/${A}`,
-      `re_user_liked_comments/${A}/book-1/commenter-1`,
-      `re_user_flagged_comments/${A}/book-1/commenter-1`,
-      `re_user_liked_comments/re_user_liked_comments-${A}-1`,
       `users/users-${A}-1`,
     ]) {
       assert.ok(a.own.includes(path), `${path} was seeded`);
       assert.equal(after.has(path), false, `${path} remains`);
     }
     for (const path of [
-      `re_banned_users/${B}`,
-      `re_user_liked_comments/${B}/book-1/commenter-1`,
-      `re_user_flagged_comments/${B}/book-1/commenter-1`,
       `users/users-${B}-1`,
     ]) {
       assert.ok(after.has(path), `${path} was touched`);
