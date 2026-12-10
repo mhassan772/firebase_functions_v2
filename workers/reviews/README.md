@@ -73,7 +73,7 @@ Run from `workers/reviews`. Staging first; repeat with production once staging i
    `npx wrangler deploy --env staging`
    `npx wrangler deploy --env=""`
    The `custom_domain` routes in `wrangler.toml` create `reviews-staging.good-storage.click` and `reviews.good-storage.click` and their certificates on the first deploy. Check: `curl https://reviews-staging.good-storage.click/v1/summary` answers 401 `unauthenticated` with `switches` all off.
-6. Seed the word list (optional, see above):
+6. Seed the word list (optional, see above). Build the SQL first with `npm run seed:words`, which reads `seed/first-word-list.json`:
    `npx wrangler d1 execute DB --remote --env staging --file seed/words.sql`
    `npx wrangler d1 execute DB --remote --file seed/words.sql`
 7. Turn the server switches on when the app is ready. The migration leaves posting and reading off. Either use the portal, which calls `PUT /admin/settings` with `{ "postingEnabled": true, "readingEnabled": true }`, or run:

@@ -8,7 +8,7 @@
     "typecheck": "tsc --noEmit",
     "test": "TZ=UTC vitest run",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
-    "seed:words": "node seed/words-sql.ts"
+    "seed:words": "node seed/words-sql.ts seed/first-word-list.json > seed/words.sql"
   },
   "dependencies": {
     "jose": "^6.2.12"
