@@ -1,6 +1,6 @@
 # Account deletion
 
-Deleting an account removes its data from Firestore and Storage, removes its sign-in from Firebase Auth and, when the app asked for it, sends a confirmation email. The contract shared with the app is `docs/ai/plans/26-11-10/web-accounts-stage-b-spec.md` in the Mantooq_Mobile repo. This page covers the server side.
+Deleting an account removes its data from Firestore, Storage and the reviews Worker, removes its sign-in from Firebase Auth and, when the app asked for it, sends a confirmation email. The contract shared with the app is `docs/ai/plans/26-11-10/web-accounts-stage-b-spec.md` in the Mantooq_Mobile repo. This page covers the server side.
 
 What is deleted is listed in one place, `src/services/accountDeletion/inventory.ts`. A new kind of per-user data is not deleted until it is listed there.
 
@@ -8,9 +8,9 @@ What is deleted is listed in one place, `src/services/accountDeletion/inventory.
 
 | Function | Kind | What it does |
 |---|---|---|
-| `deleteAccount` | Callable, europe-west2 | The app's delete. Purges, deletes the Auth user, sends the confirmation. 540 s, 512 MB, with the SES secrets and `STRIPE_WEB_SECRET_KEY`. |
-| `accountDeletedCleanup` | Auth `onDelete` | Runs the same purge whenever an Auth user is deleted by any route, including app versions that delete the sign-in themselves and deletions in the console. No retry, no email. 540 s, 512 MB, at most 5 instances, with `STRIPE_WEB_SECRET_KEY`. |
-| `sweepDeletedAccounts` | Scheduled, every Monday 03:00 UTC | Purges every open deletion again and closes the clean ones. 540 s, 512 MB, with `STRIPE_WEB_SECRET_KEY`. |
+| `deleteAccount` | Callable, europe-west2 | The app's delete. Purges, deletes the Auth user, sends the confirmation. 540 s, 512 MB, with the SES secrets, `STRIPE_WEB_SECRET_KEY` and `REVIEWS_SERVICE_KEY`. |
+| `accountDeletedCleanup` | Auth `onDelete` | Runs the same purge whenever an Auth user is deleted by any route, including app versions that delete the sign-in themselves and deletions in the console. No retry, no email. 540 s, 512 MB, at most 5 instances, with `STRIPE_WEB_SECRET_KEY` and `REVIEWS_SERVICE_KEY`. |
+| `sweepDeletedAccounts` | Scheduled, every Monday 03:00 UTC | Purges every open deletion again and closes the clean ones. 540 s, 512 MB, with `STRIPE_WEB_SECRET_KEY` and `REVIEWS_SERVICE_KEY`. |
 
 None of them runs as a custom service account.
 
@@ -64,15 +64,20 @@ Order:
 
 1. Open the tombstone.
 2. Read the device ids in `url_grants/{uid}.devices`.
-3. Delete the account's Stripe customer for the key's mode, named in `web_customers/{uid}`, which cancels its web subscriptions at once with no refund. No mapping means no Stripe call, so an account that never bought on the web needs no key. A customer already deleted is not an error. A mapping with no key configured fails the step, and so does a Stripe error; `web_customers/{uid}` is then kept for the next run (see step 6).
-4. Delete `listener_totals/{uid}`. First, because deleting a `listening_history` chunk fires `listeningDaysMonthTrigger`, which writes a month's value back into this document while it still holds an entry for that month.
-5. Remove the uid from `guestUids` on each `url_grants_devices` document read in step 2 and set `guestUidsCount` to what remains, in a transaction. The documents themselves stay.
-6. Delete the documents keyed by uid, each with all of its subcollections: `users`, `favourites`, `favorites_v2`, `playback_progress`, `playback_progress_v2`, `episode_progress`, `converted_podcasts`, `podcast_subscriptions`, `episodes_lists`, `pdf_progress`, `completed_book`, `completed_books_v2`, `archived_episodes`, `blocked_content`, `playlists`, `playlists_v2`, `routines`, `routine_activity`, `listen_times`, `device_sessions`, `device_sessions_v2`, `user_settings`, `listening_history`, `bookmarks`, `user_books`, `subscription_master`, `url_grants`, `users_my_mantooq`, `user_store_country`; and the two `auth_email_throttle` counters, the address one only when the email is known. `web_customers/{uid}` and the purchase throttle's `web_purchase_throttle/uid_<uid>` are deleted only when step 3 went through in this run, since the mapping is the only way back to the Stripe customer; otherwise they are left and the step counts as failed. `url_grants/{uid}` holds the device ids, so it is deleted only when steps 2 and 5 both went through in this run; otherwise it is left for the next run and the step counts as failed.
-7. Delete the documents found by a field holding the uid: `user_guid` on `book_listeners`, `podcast_listeners`, `podcast_audit`, `converted_podcast_audit` and `reporting_issues`; `userId` on `auto_reported_issues`; `ownerUid` on `shared_collections`; `uid` on `content_reports`; and `id` on `users`, for older user documents whose id is not the uid.
-8. Delete the subscription records: every slot document in `subscription_store_state`, the hashed and the raw-uid documents in `subscriptions_manual`, and `subscription_acknowledgements` and `subscription_purchase_ownership` where `uid` is the account.
-9. Anonymise the payment requests in `subscriptions_to_be_approved` and `subscription_migration_restoration`, and remove `uid` from the account's `web_purchases` entries, setting `anonymised_at`.
-10. Delete every Storage object in bucket `mantooq-images-p` whose name starts with `<folder>/<uid>_` under `subscriptions/`, `restoreSubscriptionMigration/`, `reportingIssues/` and `logFiles/`. Paths stored on documents are not followed: every upload handler names its file with that prefix, and a stored path could name another account's file.
-11. Record `lastRunOk` on the tombstone.
+3. Delete the account's Stripe customer for the key's mode, named in `web_customers/{uid}`, which cancels its web subscriptions at once with no refund. No mapping means no Stripe call, so an account that never bought on the web needs no key. A customer already deleted is not an error. A mapping with no key configured fails the step, and so does a Stripe error; `web_customers/{uid}` is then kept for the next run (see step 7).
+4. Delete the account's reviews in the reviews Worker (see below).
+5. Delete `listener_totals/{uid}`. First, because deleting a `listening_history` chunk fires `listeningDaysMonthTrigger`, which writes a month's value back into this document while it still holds an entry for that month.
+6. Remove the uid from `guestUids` on each `url_grants_devices` document read in step 2 and set `guestUidsCount` to what remains, in a transaction. The documents themselves stay.
+7. Delete the documents keyed by uid, each with all of its subcollections: `users`, `favourites`, `favorites_v2`, `playback_progress`, `playback_progress_v2`, `episode_progress`, `converted_podcasts`, `podcast_subscriptions`, `episodes_lists`, `pdf_progress`, `completed_book`, `completed_books_v2`, `archived_episodes`, `blocked_content`, `playlists`, `playlists_v2`, `routines`, `routine_activity`, `listen_times`, `device_sessions`, `device_sessions_v2`, `user_settings`, `listening_history`, `bookmarks`, `user_books`, `subscription_master`, `url_grants`, `users_my_mantooq`, `user_store_country`; and the two `auth_email_throttle` counters, the address one only when the email is known. `web_customers/{uid}` and the purchase throttle's `web_purchase_throttle/uid_<uid>` are deleted only when step 3 went through in this run, since the mapping is the only way back to the Stripe customer; otherwise they are left and the step counts as failed. `url_grants/{uid}` holds the device ids, so it is deleted only when steps 2 and 6 both went through in this run; otherwise it is left for the next run and the step counts as failed.
+8. Delete the documents found by a field holding the uid: `user_guid` on `book_listeners`, `podcast_listeners`, `podcast_audit`, `converted_podcast_audit` and `reporting_issues`; `userId` on `auto_reported_issues`; `ownerUid` on `shared_collections`; `uid` on `content_reports`; and `id` on `users`, for older user documents whose id is not the uid.
+9. Delete the subscription records: every slot document in `subscription_store_state`, the hashed and the raw-uid documents in `subscriptions_manual`, and `subscription_acknowledgements` and `subscription_purchase_ownership` where `uid` is the account.
+10. Anonymise the payment requests in `subscriptions_to_be_approved` and `subscription_migration_restoration`, and remove `uid` from the account's `web_purchases` entries, setting `anonymised_at`.
+11. Delete every Storage object in bucket `mantooq-images-p` whose name starts with `<folder>/<uid>_` under `subscriptions/`, `restoreSubscriptionMigration/`, `reportingIssues/` and `logFiles/`. Paths stored on documents are not followed: every upload handler names its file with that prefix, and a stored path could name another account's file.
+12. Record `lastRunOk` on the tombstone.
+
+## Reviews
+
+Reviews, with the votes, flags, blocks and reviewer row that go with them, live in the reviews Worker's D1 database on Cloudflare (`workers/reviews/API.md`), not in Firestore. Step 4 calls `DELETE https://reviews.good-storage.click/service/users/{uid}` with the header `X-Service-Key`, read from the secret `REVIEWS_SERVICE_KEY`; the Worker compares it with its own `SERVICE_KEY`. The route is idempotent, so a repeat finds nothing and answers 200. Any 2xx is success whatever its counts; anything else, a network failure, a 20 s timeout or a missing secret (logged as `reviews_user_delete_key_missing`) fails the step, and the weekly cleanup tries again. Like any failed step, it makes `deleteAccount` answer `internal` and keep the sign-in.
 
 ## What is anonymised
 

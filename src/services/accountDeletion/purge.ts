@@ -56,6 +56,11 @@ export interface PurgeDeps {
   now: () => number;
   /** Ends the account's web subscriptions at Stripe. Must return without a Stripe call when the account has no customer. */
   cancelWebSubscription: (uid: string) => Promise<void>;
+  /**
+   * Deletes the account's reviews, votes, flags, blocks and reviewer row in the reviews Worker,
+   * and says how many rows went. Must throw on anything but a confirmed deletion.
+   */
+  deleteReviews: (uid: string) => Promise<number>;
 }
 
 export interface PurgeOptions {
@@ -69,6 +74,7 @@ export type PurgeStep =
   | "tombstone"
   | "read"
   | "web_subscription"
+  | "reviews"
   | "listener_totals"
   | "uid_keyed"
   | "field_keyed"
@@ -154,6 +160,8 @@ export async function purgeAccount(uid: string, deps: PurgeDeps, options: PurgeO
     webDone = true;
     return 0;
   });
+
+  await run("reviews", () => deps.deleteReviews(uid));
 
   await run("listener_totals", () => deleteDocuments(db, [db.collection(LISTENER_TOTALS_COLLECTION).doc(uid)]));
 

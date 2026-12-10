@@ -199,6 +199,7 @@ const purgeDeps = (storage, now = Date.now) => ({
   storage,
   now,
   cancelWebSubscription: async () => {},
+  deleteReviews: async () => 0,
 });
 
 describe("purgeAccount", () => {

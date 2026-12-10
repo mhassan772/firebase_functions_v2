@@ -45,6 +45,7 @@ export { reportStoreCountry } from "./functions/account/reportStoreCountry";
 export { deleteAccount } from "./functions/account/deleteAccount";
 export { accountDeletedCleanup } from "./functions/account/accountDeletedCleanup";
 export { sweepDeletedAccounts } from "./functions/account/sweepDeletedAccounts";
+export { reviewsRelay } from "./functions/reviews/reviewsRelay";
 export { refreshPublicStats } from "./functions/publicStats/refreshPublicStats";
 export { checkPublicListeners } from "./functions/publicStats/checkPublicListeners";
 export { listeningDaysMonthTrigger } from "./functions/communityGoals/listeningDaysMonthTrigger";

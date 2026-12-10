@@ -7,6 +7,7 @@ const { purgeAccount, PurgeRefusedError, PURGEABLE_UID } = require("../lib/servi
 const inventory = require("../lib/services/accountDeletion/inventory");
 const { handleDeleteAccount, handleAccountDeleted } = require("../lib/handlers/accountDeletionHandlers");
 const { RECENT_LOGIN_MS } = require("../lib/utils/callableAuth");
+const { deleteUserReviews, ReviewsDeleteError } = require("../lib/services/reviews/deleteUserReviews");
 
 const NOW = Date.UTC(2026, 10, 11, 12, 0, 0);
 const UID = "Abcdefghij0123456789XYZ0";
@@ -32,7 +33,13 @@ describe("purge guards and step isolation", () => {
   test("refuses an empty uid or one that is not letters and digits, touching nothing", async () => {
     const storage = fakeStorage();
     let cancelled = 0;
-    const deps = { firestore: {}, storage, now: () => NOW, cancelWebSubscription: async () => void cancelled++ };
+    const deps = {
+      firestore: {},
+      storage,
+      now: () => NOW,
+      cancelWebSubscription: async () => void cancelled++,
+      deleteReviews: async () => void cancelled++,
+    };
     for (const uid of ["", "short", "abc/defghijklmnopqrstuvwxyz", "Abcdefghij0123456789_XYZ", "A".repeat(41), undefined]) {
       await assert.rejects(purgeAccount(uid, deps), PurgeRefusedError, String(uid));
     }
@@ -53,6 +60,7 @@ describe("purge guards and step isolation", () => {
         cancelled++;
         throw new Error("provider down");
       },
+      deleteReviews: async () => 0,
     });
     assert.equal(result.ok, false);
     assert.equal(cancelled, 1);
@@ -78,9 +86,108 @@ describe("purge guards and step isolation", () => {
 
   test("one failing Storage folder still lets the other folders run", async () => {
     const storage = fakeStorage({ failPrefix: "reportingIssues/" });
-    const result = await purgeAccount(UID, { firestore: {}, storage, now: () => NOW, cancelWebSubscription: async () => {} });
+    const result = await purgeAccount(UID, {
+      firestore: {},
+      storage,
+      now: () => NOW,
+      cancelWebSubscription: async () => {},
+      deleteReviews: async () => 0,
+    });
     assert.equal(storage.calls.prefixes.length, inventory.STORAGE_UID_PREFIX_FOLDERS.length);
     assert.ok(result.failedSteps.includes("storage"));
+  });
+
+  test("the reviews step gets the uid, and a refusal is recorded without stopping the later steps", async () => {
+    const storage = fakeStorage();
+    const asked = [];
+    const result = await purgeAccount(UID, {
+      firestore: {},
+      storage,
+      now: () => NOW,
+      cancelWebSubscription: async () => {},
+      deleteReviews: async (uid) => {
+        asked.push(uid);
+        throw new ReviewsDeleteError("http-503");
+      },
+    });
+    assert.deepEqual(asked, [UID]);
+    assert.ok(result.failedSteps.includes("reviews"));
+    assert.equal(result.ok, false);
+    assert.equal(storage.calls.prefixes.length, inventory.STORAGE_UID_PREFIX_FOLDERS.length, "Storage still ran");
+    assert.ok(!result.failedSteps.includes("storage"));
+  });
+
+  test("a confirmed reviews deletion is not a failed step and records its count", async () => {
+    const result = await purgeAccount(UID, {
+      firestore: {},
+      storage: fakeStorage(),
+      now: () => NOW,
+      cancelWebSubscription: async () => {},
+      deleteReviews: async () => 7,
+    });
+    assert.ok(!result.failedSteps.includes("reviews"));
+    assert.equal(result.counts.reviews, 7);
+  });
+});
+
+describe("deleteUserReviews", () => {
+  const BASE = "https://reviews.example.test";
+
+  function worker(answer) {
+    const calls = [];
+    return {
+      calls,
+      fetch: async (url, init) => {
+        calls.push({ url, init });
+        if (answer instanceof Error) throw answer;
+        return typeof answer === "function" ? answer(init) : answer.clone();
+      },
+    };
+  }
+
+  test("calls the service route with the key and sums the counts", async () => {
+    const body = { deleted: { reviews: 3, votes: 12, flags: 1, blocks: 2, reviewer: 1 } };
+    const fake = worker(new Response(JSON.stringify(body), { status: 200 }));
+    const count = await deleteUserReviews(UID, { fetch: fake.fetch, baseUrl: BASE, serviceKey: "k" });
+    assert.equal(count, 19);
+    assert.equal(fake.calls.length, 1);
+    assert.equal(fake.calls[0].url, `${BASE}/service/users/${UID}`);
+    assert.equal(fake.calls[0].init.method, "DELETE");
+    assert.deepEqual(fake.calls[0].init.headers, { "X-Service-Key": "k" });
+  });
+
+  test("any 2xx is success whatever the body says", async () => {
+    for (const response of [new Response(null, { status: 204 }), new Response("not json", { status: 200 })]) {
+      const fake = worker(response);
+      assert.equal(await deleteUserReviews(UID, { fetch: fake.fetch, baseUrl: BASE, serviceKey: "k" }), 0);
+    }
+  });
+
+  test("a missing key fails without calling the Worker", async () => {
+    const fake = worker(new Response("{}", { status: 200 }));
+    for (const serviceKey of [undefined, ""]) {
+      await assert.rejects(deleteUserReviews(UID, { fetch: fake.fetch, baseUrl: BASE, serviceKey }), {
+        code: "service-key-missing",
+      });
+    }
+    assert.equal(fake.calls.length, 0);
+  });
+
+  test("a non-2xx, a network failure and a timeout all fail", async () => {
+    for (const [answer, code] of [
+      [new Response('{"error":{"code":"forbidden"}}', { status: 403 }), "http-403"],
+      [new Response("", { status: 500 }), "http-500"],
+      [new Response("", { status: 302, headers: { location: "https://elsewhere.test" } }), "http-302"],
+      [new TypeError("fetch failed"), "network"],
+    ]) {
+      const fake = worker(answer);
+      await assert.rejects(deleteUserReviews(UID, { fetch: fake.fetch, baseUrl: BASE, serviceKey: "k" }), { code });
+    }
+    const hanging = (url, init) =>
+      new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(new Error("aborted"))));
+    await assert.rejects(deleteUserReviews(UID, { fetch: hanging, baseUrl: BASE, serviceKey: "k", timeoutMs: 10 }), {
+      code: "timeout",
+    });
   });
 });
 
@@ -135,7 +242,7 @@ function handlerFakes({ purgeOk = true, sendError, deleteError, email = "user@ex
         if (sendError) throw sendError;
       },
     },
-    purge: { firestore, storage: fakeStorage(), now: () => NOW, cancelWebSubscription: async () => {} },
+    purge: { firestore, storage: fakeStorage(), now: () => NOW, cancelWebSubscription: async () => {}, deleteReviews: async () => 0 },
     async purgeAccount(uid, _deps, options) {
       calls.purged.push([uid, options]);
       return { operationId: "op", ok: purgeOk, counts: {}, failedSteps: purgeOk ? [] : ["storage"] };

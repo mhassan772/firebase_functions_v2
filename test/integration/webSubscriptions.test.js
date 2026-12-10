@@ -445,6 +445,7 @@ describe("account deletion", () => {
       storage,
       now: Date.now,
       cancelWebSubscription: (uid) => deleteWebCustomer(uid, { firestore: db(), gateway: () => fake }),
+      deleteReviews: async () => 0,
     });
     assert.equal(result.ok, true, JSON.stringify(result.failedSteps));
     assert.equal((await fake.retrieveCustomer(customer)).deleted, true);
@@ -469,6 +470,7 @@ describe("account deletion", () => {
       storage,
       now: Date.now,
       cancelWebSubscription: (uid) => deleteWebCustomer(uid, { firestore: db(), gateway: () => fake }),
+      deleteReviews: async () => 0,
     });
     assert.equal(result.ok, false);
     assert.ok(result.failedSteps.includes("web_subscription"));
@@ -481,6 +483,7 @@ describe("account deletion", () => {
       storage,
       now: Date.now,
       cancelWebSubscription: (uid) => deleteWebCustomer(uid, { firestore: db(), gateway: () => assert.fail("no key needed") }),
+      deleteReviews: async () => 0,
     });
     assert.equal(result.ok, true, JSON.stringify(result.failedSteps));
   });

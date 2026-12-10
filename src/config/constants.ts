@@ -75,3 +75,11 @@ export const AUTH_EMAIL_SECRETS = {
   sesAccessKeyId: "AWS_SES_ACCESS_KEY_ID",
   sesSecretAccessKey: "AWS_SES_SECRET_ACCESS_KEY",
 } as const;
+
+// The reviews Worker on Cloudflare (workers/reviews/API.md). The relay forwards to it, and the
+// account purge calls its service route.
+export const REVIEWS_WORKER_URL = "https://reviews.good-storage.click";
+// Secret Manager name of the key the Worker's service route compares with its `SERVICE_KEY`.
+export const REVIEWS_SECRETS = {
+  serviceKey: "REVIEWS_SERVICE_KEY",
+} as const;

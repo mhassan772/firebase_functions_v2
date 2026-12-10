@@ -1,5 +1,5 @@
 import * as functions from "firebase-functions";
-import { REGION, STRIPE_WEB_SECRETS } from "../../config/constants";
+import { REGION, REVIEWS_SECRETS, STRIPE_WEB_SECRETS } from "../../config/constants";
 import { handleDeleteAccount } from "../../handlers/accountDeletionHandlers";
 import { AUTH_EMAIL_FUNCTION_SECRETS } from "../authEmails/deps";
 import { accountDeletionDeps } from "./accountDeletionDeps";
@@ -8,7 +8,7 @@ import { accountDeletionDeps } from "./accountDeletionDeps";
 export const deleteAccount = functions
   .region(REGION)
   .runWith({
-    secrets: [...AUTH_EMAIL_FUNCTION_SECRETS, STRIPE_WEB_SECRETS.secretKey],
+    secrets: [...AUTH_EMAIL_FUNCTION_SECRETS, STRIPE_WEB_SECRETS.secretKey, REVIEWS_SECRETS.serviceKey],
     timeoutSeconds: 540,
     memory: "512MB",
   })
