@@ -280,7 +280,8 @@ export function burstsPage(after: [number, string] | null, limit: number): Query
   const keyset = after ? " AND (i.burst_paused_at > ? OR (i.burst_paused_at = ? AND i.item_id > ?))" : "";
   return {
     sql: `SELECT i.*,
-            (SELECT COUNT(*) FROM reviews r WHERE r.item_id = i.item_id AND r.counted = 0) AS uncounted,
+            (SELECT COUNT(*) FROM reviews r WHERE r.item_id = i.item_id AND r.counted = 0
+               AND r.status != 'deleted') AS uncounted,
             (SELECT COUNT(*) FROM reviews r WHERE r.item_id = i.item_id AND r.status = 'held'
                AND r.hold_reason = 'burst') AS held_comments
           FROM items i WHERE i.burst_paused_at IS NOT NULL${keyset}

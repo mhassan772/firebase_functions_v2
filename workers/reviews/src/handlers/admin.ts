@@ -396,7 +396,7 @@ export async function putItem(ctx: Ctx): Promise<Reply> {
   }
   if (body.releaseBurst === true) {
     statements.push(
-      ctx.db.prepare("UPDATE reviews SET counted = 1 WHERE item_id = ?1 AND counted = 0").bind(itemId),
+      ctx.db.prepare("UPDATE reviews SET counted = 1 WHERE item_id = ?1 AND counted = 0 AND status != 'deleted'").bind(itemId),
       ctx.db.prepare("UPDATE items SET burst_paused_at = NULL, updated_at = ?2 WHERE item_id = ?1").bind(itemId, ctx.now)
     );
   }

@@ -606,7 +606,7 @@ Response: `{ "item": { "itemId", "itemType", "parentId", "title", "image", "revi
 
 ### Admin errors
 
-`unauthenticated`, `forbidden`, `invalid_request`, `invalid_item_id`, `type_mismatch`, `not_found`, `invalid_state` (an action not allowed from the current status), `upstream_unavailable` (the admin's `users_adminv2` document or token keys could not be read; safe to retry), `payload_too_large`, `method_not_allowed`, `internal`.
+`unauthenticated`, `forbidden`, `invalid_request`, `invalid_item_id`, `type_mismatch`, `not_found`, `invalid_state` (an action not allowed from the current status), `upstream_unavailable` (the admin's `users_adminv2` document, account state or token keys could not be read; safe to retry), `payload_too_large`, `method_not_allowed`, `internal`.
 
 ## Service route
 

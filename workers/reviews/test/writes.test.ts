@@ -468,6 +468,24 @@ describe("burst pause", () => {
     const stillHeld = await reviewRow("book-1", "u5");
     expect(stillHeld.status).toBe("held");
   });
+
+  it("keeps the marker of a deleted held review out of the burst count and out of the release", async () => {
+    h.env.BURST_MIN_RATINGS = "5";
+    for (let index = 1; index <= 6; index++) await writer(h, `u${index}`, { "book-1": 900 });
+    for (let index = 1; index <= 4; index++) await put(`u${index}`, "book-1", book(5));
+    await put("u5", "book-1", book(1, "هجوم"));
+    await put("u6", "book-1", book(1));
+    const removed = await call(h, "DELETE", "/v1/reviews/book-1?type=book", { uid: "u5" });
+    expect(removed.body.deleted).toBe(true);
+    expect((await reviewRow("book-1", "u5")).status).toBe("deleted");
+
+    makeAdminDoc("admin-1");
+    const queue = await call(h, "GET", "/admin/queue?tab=bursts", { uid: "admin-1" });
+    expect(queue.body.items).toEqual([expect.objectContaining({ itemId: "book-1", uncountedRatings: 1, heldComments: 0 })]);
+    const released = await call(h, "PUT", "/admin/items/book-1", { uid: "admin-1", body: { itemType: "book", releaseBurst: true } });
+    expect(released.body.stats.stars).toEqual([1, 0, 0, 0, 4]);
+    expect((await reviewRow("book-1", "u5")).counted).toBe(0);
+  });
 });
 
 describe("names", () => {
