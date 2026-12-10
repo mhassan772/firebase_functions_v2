@@ -1,4 +1,5 @@
 import { ApiError } from "../http";
+import { logError } from "../log";
 import { indexIdOf } from "../ids";
 
 const TIMEOUT_MS = 5000;
@@ -22,13 +23,15 @@ async function get(baseUrl: string, path: string, authorization: string): Promis
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
   } catch (error) {
-    throw new ApiError("upstream_unavailable", `Podcast API did not answer: ${String(error).slice(0, 120)}`);
+    logError("podcast_api.failed", { path, error: error instanceof Error ? error.name : "unknown" });
+    throw new ApiError("upstream_unavailable", "The podcast service did not answer. Try again.");
   }
   if (response.status === 404) {
     throw new ApiError("item_not_found", "The podcast API does not know this item.");
   }
   if (!response.ok) {
-    throw new ApiError("upstream_unavailable", `Podcast API answered ${response.status}.`);
+    logError("podcast_api.failed", { path, status: response.status });
+    throw new ApiError("upstream_unavailable", "The podcast service did not answer. Try again.");
   }
   try {
     const body = (await response.json()) as unknown;

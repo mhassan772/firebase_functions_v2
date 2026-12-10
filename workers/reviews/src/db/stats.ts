@@ -1,10 +1,10 @@
 import { ItemType } from "../ids";
 
 /**
- * Which reviews count in the stars: not removed, not left out by a burst pause, and not by a
+ * Which reviews count in the stars: not removed or deleted (a tombstone), not left out by a burst pause, and not by a
  * banned reviewer (API.md, decision 2). Assumes `r` is reviews and `v` is reviewers.
  */
-const COUNTS = "r.counted = 1 AND r.status <> 'removed' AND COALESCE(v.banned, 0) = 0";
+const COUNTS = "r.counted = 1 AND r.status NOT IN ('removed', 'deleted') AND COALESCE(v.banned, 0) = 0";
 /** Which reviews are shown as comments. */
 const SHOWN = "r.status = 'published' AND r.comment IS NOT NULL AND COALESCE(v.banned, 0) = 0";
 

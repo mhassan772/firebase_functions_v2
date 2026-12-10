@@ -11,6 +11,11 @@
 --                           status alone cannot say it.
 --   reviews.removed_reason  The reason an admin gave when removing a comment, shown to its writer
 --                           (plan stage 6: "the reason when a comment is ... removed").
+--   reviews.moderated       1 once an admin removed the comment or flags hid it; only an admin's
+--                           publish or restore sets it back to 0. While it is 1, any new comment
+--                           text is held, so deleting and posting again cannot undo moderation.
+--   reviews.status 'deleted'  A tombstone: the writer deleted a moderated or held review. Its text
+--                           is gone and it is never counted or shown; it keeps `moderated`.
 --   item_stats.last_comment_at  Time of the newest published comment, so GET /v1/latest can list
 --                           one comment per title from one indexed scan of item_stats.
 --   items.category_id       The book's Firestore category guid, so off categories apply without
@@ -33,7 +38,7 @@ CREATE TABLE IF NOT EXISTS reviews (
   rating            INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
   narration_rating  INTEGER CHECK (narration_rating IS NULL OR narration_rating BETWEEN 1 AND 5),
   comment           TEXT,
-  status            TEXT    NOT NULL CHECK (status IN ('published', 'held', 'hidden', 'removed')),
+  status            TEXT    NOT NULL CHECK (status IN ('published', 'held', 'hidden', 'removed', 'deleted')),
   hold_reason       TEXT,
   removed_reason    TEXT,
   listened_seconds  INTEGER NOT NULL DEFAULT 0,
@@ -41,6 +46,7 @@ CREATE TABLE IF NOT EXISTS reviews (
   helpful_count     INTEGER NOT NULL DEFAULT 0,
   flag_count        INTEGER NOT NULL DEFAULT 0,
   restored_by_admin INTEGER NOT NULL DEFAULT 0,
+  moderated         INTEGER NOT NULL DEFAULT 0,
   counted           INTEGER NOT NULL DEFAULT 1,
   created_at        INTEGER NOT NULL,
   updated_at        INTEGER NOT NULL,
@@ -48,10 +54,17 @@ CREATE TABLE IF NOT EXISTS reviews (
   PRIMARY KEY (item_id, uid)
 ) STRICT;
 
+-- One per comment sort, for one item and for a podcast's episodes (parent_id), so a page reads
+-- its rows in order and stops at LIMIT instead of sorting every comment.
 CREATE INDEX IF NOT EXISTS reviews_item_status_published ON reviews (item_id, status, published_at);
+CREATE INDEX IF NOT EXISTS reviews_item_status_helpful ON reviews (item_id, status, helpful_count, published_at);
+CREATE INDEX IF NOT EXISTS reviews_item_status_rating ON reviews (item_id, status, rating, published_at);
 CREATE INDEX IF NOT EXISTS reviews_parent_status_published ON reviews (parent_id, status, published_at);
+CREATE INDEX IF NOT EXISTS reviews_parent_status_helpful ON reviews (parent_id, status, helpful_count, published_at);
+CREATE INDEX IF NOT EXISTS reviews_parent_status_rating ON reviews (parent_id, status, rating, published_at);
 CREATE INDEX IF NOT EXISTS reviews_status_published ON reviews (status, published_at);
-CREATE INDEX IF NOT EXISTS reviews_uid ON reviews (uid);
+-- GET /v1/me lists a user's most recent reviews.
+CREATE INDEX IF NOT EXISTS reviews_uid ON reviews (uid, updated_at);
 -- Held and hidden rows have no useful published_at; the admin queue orders them by updated_at.
 CREATE INDEX IF NOT EXISTS reviews_status_updated ON reviews (status, updated_at);
 
@@ -75,6 +88,9 @@ CREATE TABLE IF NOT EXISTS item_stats (
 -- GET /v1/summary reads books and podcasts; the podcast page reads its episodes; /v1/latest
 -- reads by newest comment.
 CREATE INDEX IF NOT EXISTS item_stats_type ON item_stats (item_type);
+-- GET /v1/summary returns only the podcasts with the most ratings; this walks them in that order.
+CREATE INDEX IF NOT EXISTS item_stats_rank
+  ON item_stats (item_type, (stars_1 + stars_2 + stars_3 + stars_4 + stars_5) DESC, updated_at DESC);
 CREATE INDEX IF NOT EXISTS item_stats_parent ON item_stats (parent_id);
 CREATE INDEX IF NOT EXISTS item_stats_last_comment ON item_stats (last_comment_at);
 
@@ -125,9 +141,11 @@ CREATE TABLE IF NOT EXISTS votes (
   PRIMARY KEY (item_id, review_uid, voter_uid)
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS votes_voter ON votes (voter_uid);
+-- GET /v1/me lists a user's most recent votes.
+CREATE INDEX IF NOT EXISTS votes_voter ON votes (voter_uid, created_at);
 
--- One flag. outcome is NULL until an admin decides: 'upheld' or 'rejected'.
+-- One flag. outcome is NULL until an admin decides: 'upheld' or 'rejected'. Flags on a comment's
+-- old text are deleted when the writer changes the text.
 CREATE TABLE IF NOT EXISTS flags (
   item_id     TEXT    NOT NULL,
   review_uid  TEXT    NOT NULL,
@@ -149,6 +167,9 @@ CREATE TABLE IF NOT EXISTS blocks (
   created_at  INTEGER NOT NULL,
   PRIMARY KEY (uid, reviewer_id)
 ) STRICT;
+
+-- GET /v1/me lists a user's most recent blocks.
+CREATE INDEX IF NOT EXISTS blocks_uid_created ON blocks (uid, created_at);
 
 -- Account deletion removes other users' blocks of the deleted reviewer.
 CREATE INDEX IF NOT EXISTS blocks_reviewer ON blocks (reviewer_id);

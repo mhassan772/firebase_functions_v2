@@ -7,7 +7,7 @@ The contract the Worker, the Flutter app and the admin portal are built against.
 Decided on 2026-12-10.
 
 1. **Episode listening.** The server keeps listening time per podcast (`podcast_listeners`), not per episode. An episode review's 10-minute rule and its `listenedSeconds` use the parent podcast's `podcast_listeners` seconds. The episode's position in `episode_progress/{uid}` is not used: it measures where the user is, not how long they listened, and seeking forges it.
-2. **Which reviews count in the stars.** A review counts when its status is `published`, `held` or `hidden`, `counted = 1` (no burst pause), and its reviewer is not banned. A `removed` review does not count. So a held or flag-hidden comment's stars count at once; only an admin's removal takes them out.
+2. **Which reviews count in the stars.** A review counts when its status is `published`, `held` or `hidden`, `counted = 1` (no burst pause), and its reviewer is not banned. A `removed` review does not count. So a held or flag-hidden comment's stars count at once; only an admin's removal takes them out. A star-only `PUT` over a removed comment publishes a star-only rating that counts again; the removed text stays gone and the review stays moderated (see `PUT /v1/reviews` step 11). A deleted review left as a tombstone (see `DELETE /v1/reviews`) never counts.
 3. **Hidden content.** A book with `is_book_hidden == true`, and a podcast on the deny list or hidden in the app, can still be reviewed if the user can reach it; the app filters them out of lists with `HiddenBooksRepository` and `HiddenPodcastsRepository`.
 4. **Off categories.** `offCategories` holds book category guids (`books/{guid}.category_details.category_guid`). Podcasts and episodes have no Mantooq category and are never off by category; use `PUT /admin/items/{id}` for one podcast.
 5. **What "reviews off" does.** For an item or category that is off: no new reviews, votes or flags, and read routes return no stats and no comments for it, with `reviewsOff: true`.
@@ -32,14 +32,14 @@ Decided on 2026-12-10.
 
 | Header | When | Notes |
 |---|---|---|
-| `Authorization: Bearer <Firebase ID token>` | Every public and admin route | An expired token is accepted, as in get-urls, while the account is not deleted, disabled or revoked. |
+| `Authorization: Bearer <Firebase ID token>` | Every public and admin route | On public routes an expired token is accepted, as in get-urls, while the account is not deleted, disabled or revoked. Admin routes refuse a token more than 60 seconds past its expiry. |
 | `X-Firebase-AppCheck: <token>` | Every write | Optional. Missing or invalid never refuses a request; a review comment written without a valid token is held with `holdReason: "app_check"`. |
 
 ### Item ids
 
 | `itemType` | `itemId` | `parentId` | How the Worker checks it |
 |---|---|---|---|
-| `book` | The book guid, the id of `books/{guid}` in Firestore, as in `book_listeners/{uid}_{bookGuid}`. | Never sent. | 1–128 characters; no `/`, whitespace or control characters; does not start with `p-`, `e-` or `podcast-`; not `backfill`. On the first review, `books/{guid}` must exist. Converted and file books are not in `books`, so they get `item_not_found`. |
+| `book` | The book guid, the id of `books/{guid}` in Firestore, as in `book_listeners/{uid}_{bookGuid}`. | Never sent. | 1–128 characters; no `/`, whitespace or control characters; does not start with `p-`, `e-` or `podcast-`; not `backfill`, `.`, `..` or of the form `__…__` (Firestore refuses those ids). On the first review, `books/{guid}` must exist. Converted and file books are not in `books`, so they get `item_not_found`. |
 | `podcast` | `p-<feedId>`, the Podcast Index feed id, as in `podcast_listeners/{uid}_{podcastId}`. Example `p-920666`. | Never sent. | Matches `^p-[1-9][0-9]{0,15}$`. On the first review, `GET /v1/podcasts/{feedId}` on the podcast API must answer 200. |
 | `episode` | `e-<episodeId>`, the Podcast Index episode id, as the app stores it in `episode_progress`. Example `e-63063500232`. | Required: the podcast id, `p-<feedId>`. | Matches `^e-[1-9][0-9]{0,17}$`. On the first review, `GET /v1/episodes/{episodeId}` must answer 200 and its `episode.feedId` must equal the parent's feed id. |
 
@@ -199,7 +199,7 @@ All public routes need `Authorization`. A missing, malformed or unverifiable tok
 
 ### `GET /v1/summary`
 
-Anonymous users allowed. Star counts for every rated book and podcast, for the badges on cards. Episodes are not included. `Cache-Control: private, max-age=3600`.
+Anonymous users allowed. Star counts for every rated book and for the 2,000 podcasts with the most counted ratings (ties: the most recently updated), for the badges on cards; podcasts come from an open catalogue, so they are capped and books are not. A podcast past the cap gets its stats from `GET /v1/items`. Episodes are not included. `Cache-Control: private, max-age=3600`.
 
 ```json
 {
@@ -224,7 +224,7 @@ Anonymous users allowed. One item's stats and one page of its comments.
 | Query | Type | Default | Meaning |
 |---|---|---|---|
 | `type` | `book` \| `podcast` \| `episode` | required | Must match the id's shape. |
-| `sort` | `newest` \| `helpful` \| `stars_high` \| `stars_low` | `newest` | `helpful`: most votes first. `stars_*`: by rating. Ties: newest first. |
+| `sort` | `newest` \| `helpful` \| `stars_high` \| `stars_low` | `newest` | `helpful`: most votes first, ties newest first. `stars_high`: highest rating first, ties newest first. `stars_low`: lowest rating first, ties oldest first (each order is one index read in one direction). |
 | `stars` | 1–5 | none | Only comments with this rating. |
 | `cursor` | string | none | `nextCursor` of the previous page. Opaque; valid only with the same `sort` and `stars`. |
 | `limit` | 1–50 | 20 | Comments per page. |
@@ -247,7 +247,7 @@ Anonymous users allowed. One item's stats and one page of its comments.
 | `item` | Null when nobody has reviewed the item yet (the Worker has not looked up its title). `parentId` is added for an episode. |
 | `stats` | Zero counts when there are none. |
 | `comments` | For a podcast: its own comments and its episodes' comments together, each episode comment carrying `episode`. For a book or an episode: its own. |
-| `nextCursor` | Null on the last page. |
+| `nextCursor` | Null on the last page. A page may hold fewer than `limit` comments while `nextCursor` is not null; page on `nextCursor`, never on page size. |
 | `episodes` | Podcasts only, and only on the first page (no `cursor`): the podcast's episodes with at least one counted rating, most ratings first, at most 50. Omitted otherwise. |
 
 Reading off, or reviews off for the item (decision 5): `stats` null, `comments` `[]`, `nextCursor` null, `episodes` omitted; `item.reviewsOff` true when the item or its category is off.
@@ -274,6 +274,8 @@ Anonymous users allowed. The newest published comments, one per item: each item 
 
 Reading off: `comments` `[]`.
 
+A page may hold fewer than `limit` comments (an item with reviews off, or whose newest comment just left, is skipped) while `nextCursor` is not null; page on `nextCursor`, never on page size.
+
 Errors: `unauthenticated`, `invalid_request`, `bad_cursor`, `method_not_allowed`, `internal`.
 
 ### `GET /v1/me`
@@ -298,7 +300,7 @@ Signed-in users only. Everything the app mirrors locally. Creates the caller's r
 | `votes` | `my_review_votes` | `itemId` + `reviewerId` |
 | `blocks` | `my_review_blocks` | `reviewerId` |
 
-Each list is complete, so the app replaces its table with it. `gate.passes` is the total gate only (premium or enough total listening); the item gate is decided per write. `gate.premium` is the subscription state the Worker read.
+Caps: `reviews` holds the 2,000 most recently updated reviews; `votes` the 2,000 most recent votes on comments that are still published; `blocks` the 1,000 most recent blocks; each newest first. Within the caps each list is complete, so the app replaces its table with it. A deleted review is never listed, whatever is kept of it internally. `gate.passes` is the total gate only (premium or enough total listening); the item gate is decided per write. `gate.premium` is the subscription state the Worker read.
 
 Errors: `unauthenticated`, `guest_not_allowed`, `upstream_unavailable`, `method_not_allowed`, `internal`.
 
@@ -339,15 +341,18 @@ What happens, in order. The first failing step decides the error.
 7. Total gate: `not_enough_listening_total`. Item gate: `not_enough_listening_item`.
 8. Daily limit, for a write whose comment text is new or changed: `daily_limit`.
 9. First review of the item: look it up (see Upstream lookups) and store its title, image and category: `item_not_found`, `parent_mismatch`, `upstream_unavailable`.
-10. Text rules on a cleaned copy of the comment: links `text_refused_link`; phone numbers or emails `text_refused_contact`.
-11. Status. A star-only rating is always `published`. A comment whose text did not change keeps its status. Otherwise it is `held` with the first reason that applies: `word_list` (a word-list hit), `reedit` (it was hidden or removed), `hold_all` (hold mode `all`), `first_comment` (hold mode `first` and the reviewer has no published comment), `app_check` (no valid App Check token), `burst` (the item's burst pause is on); else `published`.
-12. Write the review, the reviewer's level and the item's stats in one atomic batch. During a burst pause the rating is stored with `counted = 0` and does not reach the stats until an admin releases the item.
+10. Text rules on a cleaned copy of the comment (see Text rules): links `text_refused_link`; phone numbers or emails `text_refused_contact`.
+11. Status. A star-only rating is always `published`, also over a removed comment: the removed text is gone, the rating counts, and the review stays moderated. A comment whose text did not change keeps its status, hold and removal reason, `restoredByAdmin` and flags exactly as they are stored when the write lands, so an admin action or a flag hide made during the request is never undone. Otherwise it is `held` with the first reason that applies: `word_list` (a word-list hit), `reedit` (an admin removed this review's comment or flags hid it, and no admin has published or restored it since; this survives deleting the review and posting again), `hold_all` (hold mode `all`), `first_comment` (hold mode `first` and the reviewer has no published comment), `app_check` (no valid App Check token), `burst` (the item's burst pause is on); else `published`.
+    New or changed text also resets `restoredByAdmin` to false and the flag count to 0, and drops the flags on the old text; the flaggers' `rejectedFlags` are not touched.
+12. Write the review, the reviewer's level and the item's stats in one atomic batch; the response is the review as stored after it. During a burst pause the rating is stored with `counted = 0` and does not reach the stats until an admin releases the item.
 
 Errors: `posting_off`, `unauthenticated`, `guest_not_allowed`, `invalid_request`, `invalid_item_id`, `too_long`, `banned`, `terms_required`, `reviews_off_for_item`, `type_mismatch`, `not_enough_listening_total`, `not_enough_listening_item`, `daily_limit`, `item_not_found`, `parent_mismatch`, `text_refused_link`, `text_refused_contact`, `upstream_unavailable`, `payload_too_large`, `method_not_allowed`, `internal`.
 
 ### `DELETE /v1/reviews/{itemId}`
 
 Deletes the caller's review with its votes and flags, and recomputes the item's stats. Allowed when posting is off and when banned. Idempotent.
+
+When the review is held, hidden or removed, or was ever moderated (removed by an admin or hidden by flags, and not since published or restored), the Worker keeps an internal tombstone in its place: no text, never counted, never returned by any route. To the writer it is gone: `GET /v1/me` does not list it and a second `DELETE` answers `deleted: false`. A later comment on the item is held with `reedit`; a later star-only rating is published and counts. Account deletion removes tombstones too. No response ever carries a `deleted` status.
 
 Query: `type` (required, as in `GET /v1/items`).
 
@@ -387,7 +392,7 @@ Flags one comment. One flag per user per comment; a repeat answers 200 and chang
 
 A flag counts unless the flagger's `rejected_flags` has reached `REJECTED_FLAGS_LIMIT`. At `FLAG_HIDE_COUNT` counted flags a published comment becomes `hidden`, unless an admin restored it before. The response never says how many flags a comment has.
 
-Checks, in order: `posting_off`, `reading_off`, `unauthenticated`, `guest_not_allowed`, `invalid_request`, `banned`, `not_found`, `own_review`, `not_enough_listening_total`, `daily_limit`.
+Checks, in order: `posting_off`, `reading_off`, `unauthenticated`, `guest_not_allowed`, `invalid_request`, `banned`, `not_found`, `own_review`, `reviews_off_for_item` (the item, its parent podcast or its category is off, as for votes), `not_enough_listening_total`, `daily_limit`.
 
 Errors: the list above, plus `invalid_item_id`, `upstream_unavailable`, `payload_too_large`, `method_not_allowed`, `internal`.
 
@@ -433,16 +438,25 @@ Response: `{ "switches": {…}, "reviewer": Reviewer (own) }`. Errors: `unauthen
 
 The Worker checks a cleaned copy and stores what the user wrote, trimmed. Cleaning: remove tashkeel, tatweel and zero-width characters; unify alef, ya and ta marbuta forms; convert Arabic-Indic digits; cut a letter repeated three or more times to two (so `رااائع` matches `راائع`, and a doubled letter such as `oo` stays); lower-case Latin letters.
 
-| Refused | Code |
-|---|---|
-| A URL scheme, `www.`, or a host name ending in a domain suffix (such as `example.com`, `t.me/x`) | `text_refused_link` |
-| An email address, or 8 or more digits in a row once spaces, dashes, dots and brackets are removed | `text_refused_contact` |
+Refusals are hard blocks, so each rule is drawn to catch the usual evasions while letting ordinary review text through.
+
+**Links** (`text_refused_link`). Before checking, these count as a dot: `.` with spaces on both sides, `(.)`, `[.]`, `[dot]`, `(dot)`, the words `dot`, `نقطه` and `دوت` standing alone between two Latin tokens, and `。` `｡` `．`; letters typed one by one with spaces (`w w w . x . c o m`) are joined. Then a link is:
+
+- a URL scheme (`https://`, `hxxp://`) or `www.`;
+- `label.suffix` where the suffix is one of `com`, `net`, `org`, `me`, `io`, `co`, `info`, `link`, `ly`, `app`, `tv`, `xyz`, `site`, `online`, `store`, `shop`, `live`, `cc`, `gg` and a few more generic ones (`biz`, `dev`, `page`, `blog`, `club`, `top`, `edu`, `gov`, `fm`, `ai`, `ws`), or the Arabic-script `كوم`, `نت`, `اورج`: always (`t.me/x`, `wa.me/…`, `example.co.uk`);
+- `label.xx` with a two-letter country suffix (such as `eg`, `sa`, `be`, `gl`, `in`): only with a `/path` after it, or when the label has at least 3 letters, the token has no apostrophe, and the letter after the dot is not a capital starting a sentence. So `youtu.be`, `goo.gl/x` and `mysite.eg` are refused; `Dr.Sa'ad`, `mr.in` and `great book.My favourite` are not.
+
+An email address is refused as a contact, not as a link.
+
+**Contacts** (`text_refused_contact`). An email address; or 8 or more digits in one run once separators between them are removed (spaces, `-`, `.`, `/`, `,`, `،`, brackets, `_`, dashes), counting a Latin `o` touching digits as `0`. Not refused: two year-like numbers together (each 1300–1500 or 1900–2100, such as `1445-1446` or `2024 2025`), and a number of 10 or 13 digits after `isbn` or `ردمك`. Anything else with 8 or more digits is refused, `page 12345678` included.
+
+**Reserved names** hold a name; they never refuse it. Both the name and each reserved name are compared on a stricter fold than the word list's: every repeated letter cut to one; spaces, punctuation and digits between letters removed; Persian and Urdu letter forms folded to Arabic (ک گ ی ں ۆ ۇ ڤ پ چ ھ ہ); Cyrillic and Greek look-alikes folded to Latin; and leet digits inside Latin words read as letters (0 o, 1 i, 3 e, 4 a, 5 s, 7 t). So `م ن ط و ق`, `mant00q` and `admіn` (Cyrillic і) match. The word list keeps the gentler cleaning above.
 
 A word-list hit (a whole cleaned word, or a cleaned phrase, from `words` with `kind = 'word'`) holds the comment or name; it is never refused. The app may run the same checks first for a quicker message; the Worker decides.
 
 ## Admin routes
 
-For the portal. `Authorization: Bearer <Firebase ID token>` of a non-anonymous user whose `users_adminv2/{uid}` document has `active == true` and a role listed in the `ADMIN_ROLES` var, which is `admin` only (decision 6). Roles are read as the portal reads them: a `roles` array decides alone; without one, the `role` string. Anyone else gets `forbidden`. Every action writes one `admin_log` row with the admin's uid.
+For the portal. `Authorization: Bearer <Firebase ID token>`, not expired (60 seconds of grace; app routes accept expired tokens, the portal always sends a fresh one), of a non-anonymous user whose account is in force (not deleted, disabled or revoked; otherwise `unauthenticated`) and whose `users_adminv2/{uid}` document has `active == true` and a role listed in the `ADMIN_ROLES` var, which is `admin` only (decision 6). Roles are read as the portal reads them: a `roles` array decides alone; without one, the `role` string. Anyone else gets `forbidden`. Every action writes one `admin_log` row with the admin's uid.
 
 CORS: requests from `https://d3qwy1twl6zl5o.cloudfront.net` (the portal), `http://localhost:5173` and `http://localhost:5174` (the `ADMIN_ORIGINS` var) get `Access-Control-Allow-Origin` for their origin, `Vary: Origin`, `Access-Control-Allow-Methods: GET, PUT, POST, DELETE, OPTIONS`, `Access-Control-Allow-Headers: Authorization, Content-Type` and `Access-Control-Max-Age: 86400`. `OPTIONS` on any path answers 204, with those headers only for an allowed origin. Public routes send no CORS headers.
 
@@ -526,9 +540,11 @@ The `held`, `hidden` and `recent` tabs list only reviews with comment text: a st
 
 | `action` | Allowed from | Effect |
 |---|---|---|
-| `publish` | `held` | `published`, `publishedAt` now. A `burst` hold is published but its rating is still uncounted until the item is released. |
-| `remove` | `held`, `published`, `hidden` | `removed` with `reason` (`abuse`, `spam`, `off_topic`, `personal_info`, `other`; absent or null stores no reason). Open flags become `upheld`. Leaves the stats. |
-| `restore` | `hidden`, `removed`, `published` | `published`, `restoredByAdmin` true, so flags cannot hide it again. Open flags become `rejected`, and each flagger's `rejectedFlags` goes up by one. |
+| `publish` | `held` | `published`, `publishedAt` now, and the review is no longer moderated. A `burst` hold is published but its rating is still uncounted until the item is released. |
+| `remove` | `held`, `published`, `hidden` | `removed` with `reason` (`abuse`, `spam`, `off_topic`, `personal_info`, `other`; absent or null stores no reason). Open flags become `upheld`. Its rating leaves the stats. The review stays moderated: later new text from its writer is held with `reedit`, even after deleting and posting again. |
+| `restore` | `hidden`, `removed`, `published` | `published`, `restoredByAdmin` true, so flags cannot hide this text again (new text from the writer clears it), and the review is no longer moderated. Open flags become `rejected`, and each flagger's `rejectedFlags` goes up by one. |
+
+A review its writer deleted after moderation is internal (a tombstone): actions on it answer `not_found`, and it is in no tab, count or reviewer page.
 
 Response: `{ "review": Moderation object }`, with the item's stats recomputed in the same batch.
 
@@ -598,7 +614,7 @@ Response: `{ "item": { "itemId", "itemType", "parentId", "title", "image", "revi
 
 Called only by the account-deletion function. Header `X-Service-Key`, compared in constant time with the secret `SERVICE_KEY`. No Firebase token.
 
-Deletes the user's reviews (with the votes and flags on them), the votes and flags they cast (lowering the vote counts they added), their blocks, other users' blocks of their reviewer id, their daily counts and their reviewer row; then recomputes the stats of every item touched, in atomic batches. Idempotent: a second call finds nothing and answers 200.
+Deletes the user's reviews, tombstones included (with the votes and flags on them), the votes and flags they cast (lowering the vote counts they added), their blocks, other users' blocks of their reviewer id, their daily counts and their reviewer row; then recomputes the stats of every item touched, in atomic batches. Idempotent: a second call finds nothing and answers 200.
 
 ```json
 { "deleted": { "reviews": 3, "votes": 12, "flags": 1, "blocks": 2, "reviewer": 1 } }
@@ -614,7 +630,7 @@ Every non-2xx response:
 { "error": { "code": "daily_limit", "message": "Daily comment limit reached.", "details": { "kind": "comment", "limit": 10, "resetsAt": 1765411200000 } }, "switches": { "...": "" } }
 ```
 
-`message` is English, for logs; the app maps `code` to its own text. `details` is present only where the table says. `switches` is present on public routes.
+`message` is English, for logs; the app maps `code` to its own text. It is a fixed text per case: what an upstream service answered is logged, never returned. `details` is present only where the table says. `switches` is present on public routes.
 
 | Code | HTTP | When | `details` |
 |---|---|---|---|
@@ -632,7 +648,7 @@ Every non-2xx response:
 | `not_enough_listening_item` | 403 | Under the item gate on this item | `{ "requiredSeconds": int }` |
 | `reviews_off_for_item` | 403 | Reviews are off for the item, its podcast or its category | |
 | `forbidden` | 403 | Admin route without an allowed role; service route with a wrong key | |
-| `item_not_found` | 404 | The book, podcast or episode does not exist upstream | |
+| `item_not_found` | 404 | The book, podcast or episode does not exist upstream, or Firestore refuses the book id as a document name (HTTP 400) | |
 | `not_found` | 404 | No such route, review, published comment or reviewer | |
 | `method_not_allowed` | 405 | Method not supported on the path | |
 | `type_mismatch` | 409 | `itemType` or `parentId` differs from the stored item | |

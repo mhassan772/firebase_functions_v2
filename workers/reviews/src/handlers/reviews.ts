@@ -19,6 +19,15 @@ import { readUserFacts } from "../upstream/firestoreReads";
 import { lookupEpisode, lookupPodcast } from "../upstream/podcastApi";
 import { ownReviewView } from "../views";
 
+/**
+ * In the review upsert: the stored text is unchanged, so the moderation fields stay as stored
+ * (never as read earlier in the request). `moderated` is never written by the writer.
+ */
+const KEPT = "(reviews.comment IS excluded.comment AND reviews.status <> 'deleted')";
+/** New text on a review an admin or flags moderated, or on a tombstone, unless the word list holds it. */
+const REEDIT = `(excluded.comment IS NOT NULL AND excluded.hold_reason IS NOT 'word_list'
+  AND (reviews.moderated = 1 OR reviews.status IN ('hidden', 'removed', 'deleted')))`;
+
 export type HoldReason = "word_list" | "reedit" | "hold_all" | "first_comment" | "app_check" | "burst";
 
 export interface StatusDecision {
@@ -29,12 +38,14 @@ export interface StatusDecision {
 
 /**
  * The status of a written review (API.md, PUT /v1/reviews step 11). A star-only rating is always
- * published; an unchanged comment keeps its status; otherwise the first hold reason wins.
+ * published; an unchanged comment keeps its status; otherwise the first hold reason wins. The
+ * review upsert applies the same `reedit` and keep-status rules again in SQL against the row as it
+ * is at write time, so a moderation that lands mid-request is never undone.
  */
 export function decideStatus(input: {
   comment: string | null;
   commentChanged: boolean;
-  existing: { status: ReviewStatus; hold_reason: string | null; removed_reason: string | null } | null;
+  existing: { status: ReviewStatus; hold_reason: string | null; removed_reason: string | null; moderated: number } | null;
   wordHit: boolean;
   holdMode: HoldMode;
   known: boolean;
@@ -42,7 +53,7 @@ export function decideStatus(input: {
   burstPaused: boolean;
 }): StatusDecision {
   if (input.comment === null) return { status: "published", holdReason: null, removedReason: null };
-  if (!input.commentChanged && input.existing) {
+  if (!input.commentChanged && input.existing && input.existing.status !== "deleted") {
     return {
       status: input.existing.status,
       holdReason: input.existing.hold_reason,
@@ -51,7 +62,7 @@ export function decideStatus(input: {
   }
   const reasons: [boolean, HoldReason][] = [
     [input.wordHit, "word_list"],
-    [input.existing?.status === "hidden" || input.existing?.status === "removed", "reedit"],
+    [input.existing !== null && wasModerated(input.existing), "reedit"],
     [input.holdMode === "all", "hold_all"],
     [input.holdMode === "first" && !input.known, "first_comment"],
     [!input.attested, "app_check"],
@@ -61,6 +72,11 @@ export function decideStatus(input: {
   return reason
     ? { status: "held", holdReason: reason, removedReason: null }
     : { status: "published", holdReason: null, removedReason: null };
+}
+
+/** Whether new text on this review must wait for an admin: moderated now or before, or a tombstone. */
+function wasModerated(existing: { status: ReviewStatus; moderated: number }): boolean {
+  return existing.moderated === 1 || ["hidden", "removed", "deleted"].includes(existing.status);
 }
 
 /**
@@ -139,7 +155,9 @@ export async function putReview(ctx: Ctx): Promise<Reply> {
     prepare(ctx.db, reviewByKey(itemId, caller.uid)).first<ReviewJoinRow>(),
   ]);
   const needsLookup = !item || item.title === null;
-  const commentChanged = comment !== null && comment !== (existing?.comment ?? null);
+  // A tombstone is no review to the writer: their next rating is new, and any comment is new text.
+  const live = existing && existing.status !== "deleted" ? existing : null;
+  const commentChanged = comment !== null && comment !== (live?.comment ?? null);
 
   const [, facts, attested] = await Promise.all([
     checkAccountInForce(caller, ctx.env),
@@ -170,7 +188,7 @@ export async function putReview(ctx: Ctx): Promise<Reply> {
   }
 
   // The burst pause: a new rating on an item already paused, or the one that starts a pause.
-  const isNewRating = !existing;
+  const isNewRating = !live;
   let burstPaused = item?.burst_paused_at != null;
   let burstStarts = false;
   if (isNewRating && !burstPaused) {
@@ -201,13 +219,10 @@ export async function putReview(ctx: Ctx): Promise<Reply> {
   });
 
   const changed =
-    !existing ||
-    existing.rating !== rating ||
-    existing.narration_rating !== narrationRating ||
-    (existing.comment ?? null) !== comment;
-  const updatedAt = changed ? ctx.now : existing!.updated_at;
-  const publishedAt = decision.status === "published" ? (existing?.published_at ?? ctx.now) : (existing?.published_at ?? null);
-  const counted = existing ? existing.counted : burstPaused ? 0 : 1;
+    !live || live.rating !== rating || live.narration_rating !== narrationRating || (live.comment ?? null) !== comment;
+  const updatedAt = changed ? ctx.now : live!.updated_at;
+  const publishedAt = decision.status === "published" ? (live?.published_at ?? ctx.now) : (live?.published_at ?? null);
+  const counted = live ? live.counted : burstPaused ? 0 : 1;
   const itemKey = { itemId, itemType: type, parentId };
 
   const statements: D1PreparedStatement[] = [
@@ -225,16 +240,31 @@ export async function putReview(ctx: Ctx): Promise<Reply> {
     );
   }
   statements.push(
+    // New text makes the flags on the old text moot: they are dropped, leaving flaggers' counts.
+    ctx.db
+      .prepare(
+        `DELETE FROM flags WHERE item_id = ?1 AND review_uid = ?2 AND EXISTS (SELECT 1 FROM reviews
+           WHERE item_id = ?1 AND uid = ?2 AND (comment IS NOT ?3 OR status = 'deleted'))`
+      )
+      .bind(itemId, caller.uid, comment),
     ctx.db
       .prepare(
         `INSERT INTO reviews (item_id, uid, item_type, parent_id, rating, narration_rating, comment, status,
            hold_reason, removed_reason, listened_seconds, finished, counted, created_at, updated_at, published_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT (item_id, uid) DO UPDATE SET rating = excluded.rating,
-           narration_rating = excluded.narration_rating, comment = excluded.comment, status = excluded.status,
-           hold_reason = excluded.hold_reason, removed_reason = excluded.removed_reason,
+           narration_rating = excluded.narration_rating, comment = excluded.comment,
+           status = CASE WHEN ${KEPT} THEN reviews.status WHEN ${REEDIT} THEN 'held' ELSE excluded.status END,
+           hold_reason = CASE WHEN ${KEPT} THEN reviews.hold_reason WHEN ${REEDIT} THEN 'reedit'
+             ELSE excluded.hold_reason END,
+           removed_reason = CASE WHEN ${KEPT} THEN reviews.removed_reason ELSE excluded.removed_reason END,
+           published_at = CASE WHEN ${KEPT} OR ${REEDIT} THEN reviews.published_at ELSE excluded.published_at END,
+           restored_by_admin = CASE WHEN ${KEPT} THEN reviews.restored_by_admin ELSE 0 END,
+           flag_count = CASE WHEN ${KEPT} THEN reviews.flag_count ELSE 0 END,
+           counted = CASE WHEN reviews.status = 'deleted' THEN excluded.counted ELSE reviews.counted END,
+           created_at = CASE WHEN reviews.status = 'deleted' THEN excluded.created_at ELSE reviews.created_at END,
            listened_seconds = excluded.listened_seconds, finished = excluded.finished,
-           updated_at = excluded.updated_at, published_at = excluded.published_at`
+           updated_at = excluded.updated_at`
       )
       .bind(
         itemId,
@@ -277,14 +307,18 @@ export async function putReview(ctx: Ctx): Promise<Reply> {
     itemType: type,
     created: isNewRating,
     commentChanged,
-    status: decision.status,
-    holdReason: decision.holdReason,
+    status: row.status,
+    holdReason: row.hold_reason,
     burstStarted: burstStarts,
   });
   return { body: { review: ownReviewView(row), stats: statsView(stats, type, ctx.config.minRatingsForAverage) } };
 }
 
-/** DELETE /v1/reviews/{itemId}: deletes the caller's review with its votes and flags. */
+/**
+ * DELETE /v1/reviews/{itemId}: deletes the caller's review with its votes and flags. A review that
+ * was moderated, or is held, hidden or removed, leaves a tombstone (status `deleted`, no text) so
+ * that posting again cannot undo moderation; it is never counted or shown.
+ */
 export async function deleteReview(ctx: Ctx): Promise<Reply> {
   const caller = await requireUser(ctx.request, ctx.env);
   const itemId = decodeSegment(ctx.params[0]);
@@ -292,21 +326,34 @@ export async function deleteReview(ctx: Ctx): Promise<Reply> {
   if (!isValidItemId(type, itemId)) throw new ApiError("invalid_item_id", `Item id does not fit type ${type}.`);
   await checkAccountInForce(caller, ctx.env);
   const existing = await ctx.db
-    .prepare("SELECT item_type, parent_id FROM reviews WHERE item_id = ?1 AND uid = ?2")
+    .prepare("SELECT item_type, parent_id, status FROM reviews WHERE item_id = ?1 AND uid = ?2")
     .bind(itemId, caller.uid)
-    .first<{ item_type: ItemType; parent_id: string | null }>();
-  if (!existing) {
+    .first<{ item_type: ItemType; parent_id: string | null; status: ReviewStatus }>();
+  if (!existing || existing.status === "deleted") {
     const stats = await selectStats(ctx.db, itemId).first<StatsRow>();
     return { body: { deleted: false, stats: statsView(stats, type, ctx.config.minRatingsForAverage) } };
   }
+  const key = [itemId, caller.uid] as const;
   const results = await ctx.db.batch([
-    ctx.db.prepare("DELETE FROM votes WHERE item_id = ?1 AND review_uid = ?2").bind(itemId, caller.uid),
-    ctx.db.prepare("DELETE FROM flags WHERE item_id = ?1 AND review_uid = ?2").bind(itemId, caller.uid),
-    ctx.db.prepare("DELETE FROM reviews WHERE item_id = ?1 AND uid = ?2").bind(itemId, caller.uid),
+    ctx.db.prepare("DELETE FROM votes WHERE item_id = ?1 AND review_uid = ?2").bind(...key),
+    ctx.db.prepare("DELETE FROM flags WHERE item_id = ?1 AND review_uid = ?2").bind(...key),
+    // Which of the two applies is decided on the row as it is now, not as read above.
+    ctx.db
+      .prepare(
+        `UPDATE reviews SET status = 'deleted', comment = NULL, narration_rating = NULL, hold_reason = NULL,
+           removed_reason = NULL, helpful_count = 0, flag_count = 0, restored_by_admin = 0, published_at = NULL,
+           updated_at = ?3
+         WHERE item_id = ?1 AND uid = ?2 AND (moderated = 1 OR status IN ('held', 'hidden', 'removed'))`
+      )
+      .bind(...key, ctx.now),
+    ctx.db
+      .prepare("DELETE FROM reviews WHERE item_id = ?1 AND uid = ?2 AND moderated = 0 AND status = 'published'")
+      .bind(...key),
     recomputeStats(ctx.db, { itemId, itemType: existing.item_type, parentId: existing.parent_id }, ctx.now),
     selectStats(ctx.db, itemId),
   ]);
-  logEvent("review.deleted", { user: await userTag(caller.uid), itemType: existing.item_type });
+  const tombstone = (results[2].meta?.changes ?? 0) > 0;
+  logEvent("review.deleted", { user: await userTag(caller.uid), itemType: existing.item_type, tombstone });
   const stats = (results[results.length - 1].results as StatsRow[])[0];
   return { body: { deleted: true, stats: statsView(stats, existing.item_type, ctx.config.minRatingsForAverage) } };
 }

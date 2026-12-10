@@ -66,13 +66,13 @@ async function counts(ctx: Ctx): Promise<Record<string, number>> {
 
 /** GET /admin/counts: the menu badge. */
 export async function getCounts(ctx: Ctx): Promise<Reply> {
-  await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles);
+  await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles, ctx.now);
   return { body: await counts(ctx) };
 }
 
 /** GET /admin/queue?tab=…: one page of a moderation list. */
 export async function getQueue(ctx: Ctx): Promise<Reply> {
-  await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles);
+  await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles, ctx.now);
   const tab = ctx.url.searchParams.get("tab");
   const limit = readLimit(ctx.url, 50, 100);
   const cursor = ctx.url.searchParams.get("cursor");
@@ -127,7 +127,7 @@ export async function getQueue(ctx: Ctx): Promise<Reply> {
 
 /** GET /admin/reviewers/{reviewerId}: the reviewer and their latest 100 reviews. */
 export async function getReviewer(ctx: Ctx): Promise<Reply> {
-  await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles);
+  await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles, ctx.now);
   const reviewer = await reviewerByPublicId(ctx.db, ctx.params[0]);
   if (!reviewer) throw new ApiError("not_found", "No such reviewer.");
   const [count, reviews] = await Promise.all([
@@ -141,7 +141,7 @@ export async function getReviewer(ctx: Ctx): Promise<Reply> {
 
 /** POST /admin/reviews/{itemId}/{reviewerId}: publish, remove or restore one review. */
 export async function postReviewAction(ctx: Ctx): Promise<Reply> {
-  const admin = await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles);
+  const admin = await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles, ctx.now);
   const itemId = decodeSegment(ctx.params[0]);
   const body = await readJsonObject(ctx.request);
   const action = body.action;
@@ -154,7 +154,8 @@ export async function postReviewAction(ctx: Ctx): Promise<Reply> {
   }
   const reviewer = await reviewerByPublicId(ctx.db, ctx.params[1]);
   const review = reviewer ? await prepare(ctx.db, reviewByKey(itemId, reviewer.uid)).first<ReviewJoinRow>() : null;
-  if (!reviewer || !review) throw new ApiError("not_found", "No such review.");
+  // A tombstone (the writer deleted a moderated review) is internal: to admins it does not exist.
+  if (!reviewer || !review || review.status === "deleted") throw new ApiError("not_found", "No such review.");
   const allowed = { publish: ["held"], remove: ["held", "published", "hidden"], restore: ["hidden", "removed", "published"] }[action];
   if (!allowed.includes(review.status)) {
     throw new ApiError("invalid_state", `Cannot ${action} a ${review.status} review.`, { status: review.status });
@@ -166,15 +167,19 @@ export async function postReviewAction(ctx: Ctx): Promise<Reply> {
     statements.push(
       ctx.db
         .prepare(
-          `UPDATE reviews SET status = 'published', hold_reason = NULL, published_at = COALESCE(published_at, ?3)
-           WHERE item_id = ?1 AND uid = ?2`
+          `UPDATE reviews SET status = 'published', hold_reason = NULL, moderated = 0,
+             published_at = COALESCE(published_at, ?3)
+           WHERE item_id = ?1 AND uid = ?2 AND status = 'held'`
         )
         .bind(...key, ctx.now)
     );
   } else if (action === "remove") {
     statements.push(
       ctx.db
-        .prepare("UPDATE reviews SET status = 'removed', hold_reason = NULL, removed_reason = ?3 WHERE item_id = ?1 AND uid = ?2")
+        .prepare(
+          `UPDATE reviews SET status = 'removed', hold_reason = NULL, removed_reason = ?3, moderated = 1
+           WHERE item_id = ?1 AND uid = ?2 AND status IN ('held', 'published', 'hidden')`
+        )
         .bind(...key, reason),
       ctx.db.prepare("UPDATE flags SET outcome = 'upheld' WHERE item_id = ?1 AND review_uid = ?2 AND outcome IS NULL").bind(...key)
     );
@@ -183,8 +188,8 @@ export async function postReviewAction(ctx: Ctx): Promise<Reply> {
       ctx.db
         .prepare(
           `UPDATE reviews SET status = 'published', hold_reason = NULL, removed_reason = NULL, restored_by_admin = 1,
-             published_at = COALESCE(published_at, ?3)
-           WHERE item_id = ?1 AND uid = ?2`
+             moderated = 0, published_at = COALESCE(published_at, ?3)
+           WHERE item_id = ?1 AND uid = ?2 AND status IN ('hidden', 'removed', 'published')`
         )
         .bind(...key, ctx.now),
       // Each flagger's rejected count goes up before their flags are marked rejected.
@@ -222,7 +227,7 @@ async function recomputeUserItems(ctx: Ctx, uid: string): Promise<D1PreparedStat
 
 /** POST /admin/reviewers/{reviewerId}: ban, unban, approve or reject a held name. */
 export async function postReviewerAction(ctx: Ctx): Promise<Reply> {
-  const admin = await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles);
+  const admin = await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles, ctx.now);
   const body = await readJsonObject(ctx.request);
   const action = body.action;
   if (action !== "ban" && action !== "unban" && action !== "approve_name" && action !== "reject_name") {
@@ -265,13 +270,13 @@ function settingsView(ctx: Ctx, settings: Settings): Record<string, unknown> {
 
 /** GET /admin/settings. */
 export async function getSettings(ctx: Ctx): Promise<Reply> {
-  await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles);
+  await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles, ctx.now);
   return { body: settingsView(ctx, await readSettings(ctx.db)) };
 }
 
 /** PUT /admin/settings: any subset of the switches. */
 export async function putSettings(ctx: Ctx): Promise<Reply> {
-  const admin = await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles);
+  const admin = await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles, ctx.now);
   const body = await readJsonObject(ctx.request);
   const changes: Partial<Settings> = {};
   for (const field of ["postingEnabled", "readingEnabled"] as const) {
@@ -310,7 +315,7 @@ function wordsView(rows: Awaited<ReturnType<typeof listWords>>): Record<string, 
 
 /** GET /admin/words. */
 export async function getWords(ctx: Ctx): Promise<Reply> {
-  await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles);
+  await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles, ctx.now);
   return { body: wordsView(await listWords(ctx.db)) };
 }
 
@@ -332,7 +337,7 @@ function readWordEntries(value: unknown, field: string): { word: string; kind: "
 
 /** PUT /admin/words: adds and removes entries, stored cleaned. */
 export async function putWords(ctx: Ctx): Promise<Reply> {
-  const admin = await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles);
+  const admin = await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles, ctx.now);
   const body = await readJsonObject(ctx.request);
   const add = readWordEntries(body.add, "add");
   const remove = readWordEntries(body.remove, "remove");
@@ -360,7 +365,7 @@ export async function putWords(ctx: Ctx): Promise<Reply> {
 
 /** PUT /admin/items/{itemId}: reviews off or on for one item; ends a burst pause. */
 export async function putItem(ctx: Ctx): Promise<Reply> {
-  const admin = await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles);
+  const admin = await requireAdmin(ctx.request, ctx.env, ctx.config.adminRoles, ctx.now);
   const itemId = decodeSegment(ctx.params[0]);
   const body = await readJsonObject(ctx.request);
   const type = readItemType(body.itemType, "itemType");

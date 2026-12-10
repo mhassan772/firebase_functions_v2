@@ -194,7 +194,7 @@ describe("GET /v1/items", () => {
 
     it("orders each sort as documented", async () => {
       expect(await pages("&sort=stars_high", 50)).toEqual(["c7", "c3", "c1", "c6", "c5", "c2", "c4"]);
-      expect(await pages("&sort=stars_low", 50)).toEqual(["c4", "c5", "c2", "c6", "c7", "c3", "c1"]);
+      expect(await pages("&sort=stars_low", 50)).toEqual(["c4", "c2", "c5", "c6", "c1", "c3", "c7"]);
       expect((await pages("&sort=helpful", 50)).slice(0, 3)).toEqual(["c6", "c5", "c1"]);
       expect(await pages("&sort=newest", 50)).toEqual(["c7", "c6", "c5", "c4", "c3", "c2", "c1"]);
     });

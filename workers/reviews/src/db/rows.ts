@@ -1,6 +1,7 @@
 import { ItemType } from "../ids";
 
-export type ReviewStatus = "published" | "held" | "hidden" | "removed";
+/** `deleted` is an internal tombstone; no response ever carries it. */
+export type ReviewStatus = "published" | "held" | "hidden" | "removed" | "deleted";
 export type NameStatus = "none" | "published" | "held" | "rejected";
 
 export interface ReviewerRow {
@@ -51,6 +52,7 @@ export interface ReviewJoinRow {
   helpful_count: number;
   flag_count: number;
   restored_by_admin: number;
+  moderated: number;
   counted: number;
   created_at: number;
   updated_at: number;
@@ -72,7 +74,7 @@ export interface ReviewJoinRow {
 /** The columns of ReviewJoinRow; the query joins `reviewers v` and `LEFT JOIN items i`. */
 export const REVIEW_COLUMNS = `r.rowid AS row_id, r.item_id, r.item_type, r.parent_id, r.uid, r.rating,
   r.narration_rating, r.comment, r.status, r.hold_reason, r.removed_reason, r.listened_seconds, r.finished,
-  r.helpful_count, r.flag_count, r.restored_by_admin, r.counted, r.created_at, r.updated_at, r.published_at,
+  r.helpful_count, r.flag_count, r.restored_by_admin, r.moderated, r.counted, r.created_at, r.updated_at, r.published_at,
   v.reviewer_id, v.name, v.name_status, v.pending_name, v.name_changed_at, v.level, v.show_level, v.banned,
   v.rejected_flags, i.title AS item_title, i.image AS item_image, i.reviews_off AS item_reviews_off`;
 

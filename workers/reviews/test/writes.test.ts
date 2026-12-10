@@ -290,7 +290,7 @@ describe("status decision", () => {
   };
 
   it("applies the hold reasons in order", () => {
-    const all = { ...base, wordHit: true, existing: { status: "hidden" as const, hold_reason: "flags", removed_reason: null }, holdMode: "all" as const, known: false, attested: false, burstPaused: true };
+    const all = { ...base, wordHit: true, existing: { status: "hidden" as const, hold_reason: "flags", removed_reason: null, moderated: 1 }, holdMode: "all" as const, known: false, attested: false, burstPaused: true };
     expect(decideStatus(all).holdReason).toBe("word_list");
     expect(decideStatus({ ...all, wordHit: false }).holdReason).toBe("reedit");
     expect(decideStatus({ ...all, wordHit: false, existing: null }).holdReason).toBe("hold_all");
@@ -307,7 +307,7 @@ describe("status decision", () => {
   });
 
   it("keeps the status of an unchanged comment", () => {
-    const existing = { status: "removed" as const, hold_reason: null, removed_reason: "spam" };
+    const existing = { status: "removed" as const, hold_reason: null, removed_reason: "spam", moderated: 1 };
     expect(decideStatus({ ...base, commentChanged: false, existing })).toEqual({
       status: "removed",
       holdReason: null,

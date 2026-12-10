@@ -18,6 +18,15 @@ interface Target {
   parentId: string | null;
 }
 
+/** reviews_off_for_item when the item, its podcast or its book category is off. */
+async function refuseWhenReviewsOff(ctx: Ctx, itemId: string, target: Target): Promise<void> {
+  const [item, parent] = await Promise.all([
+    itemById(ctx.db, itemId),
+    target.parentId ? itemById(ctx.db, target.parentId) : Promise.resolve(null),
+  ]);
+  if (reviewsOff(item, parent, ctx.settings)) throw new ApiError("reviews_off_for_item", "Reviews are off for this item.");
+}
+
 /** The published comment of [reviewerId] on [itemId], or not_found. */
 async function findTarget(ctx: Ctx, itemId: string, reviewerId: string): Promise<Target> {
   const reviewer = await reviewerByPublicId(ctx.db, reviewerId);
@@ -63,11 +72,7 @@ export async function putOrDeleteVote(ctx: Ctx): Promise<Reply> {
   if (voter?.banned === 1) throw new ApiError("banned", "This reviewer is banned.");
   const target = await findTarget(ctx, itemId, reviewerId);
   if (target.reviewer.uid === caller.uid) throw new ApiError("own_review", "Cannot vote on one's own comment.");
-  const [item, parent] = await Promise.all([
-    itemById(ctx.db, itemId),
-    target.parentId ? itemById(ctx.db, target.parentId) : Promise.resolve(null),
-  ]);
-  if (reviewsOff(item, parent, ctx.settings)) throw new ApiError("reviews_off_for_item", "Reviews are off for this item.");
+  await refuseWhenReviewsOff(ctx, itemId, target);
   requireTotalGate(await readUserFacts(ctx.env, caller.uid, ctx.now), ctx.config);
 
   const already = await ctx.db
@@ -111,6 +116,7 @@ export async function postFlag(ctx: Ctx): Promise<Reply> {
   if (flagger?.banned === 1) throw new ApiError("banned", "This reviewer is banned.");
   const target = await findTarget(ctx, itemId, body.reviewerId as string);
   if (target.reviewer.uid === caller.uid) throw new ApiError("own_review", "Cannot flag one's own comment.");
+  await refuseWhenReviewsOff(ctx, itemId, target);
   requireTotalGate(await readUserFacts(ctx.env, caller.uid, ctx.now), ctx.config);
 
   const already = await ctx.db
@@ -132,7 +138,7 @@ export async function postFlag(ctx: Ctx): Promise<Reply> {
     recomputeFlagCount(ctx.db, itemId, target.reviewer.uid),
     ctx.db
       .prepare(
-        `UPDATE reviews SET status = 'hidden', hold_reason = 'flags', updated_at = ?3
+        `UPDATE reviews SET status = 'hidden', hold_reason = 'flags', moderated = 1, updated_at = ?3
          WHERE item_id = ?1 AND uid = ?2 AND status = 'published' AND restored_by_admin = 0 AND flag_count >= ?4`
       )
       .bind(itemId, target.reviewer.uid, ctx.now, ctx.config.flagHideCount),

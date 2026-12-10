@@ -26,7 +26,11 @@ export function isValidItemId(type: ItemType, itemId: string): boolean {
         !itemId.startsWith("p-") &&
         !itemId.startsWith("e-") &&
         !itemId.startsWith("podcast-") &&
-        itemId !== "backfill"
+        itemId !== "backfill" &&
+        // Firestore refuses these as document ids.
+        itemId !== "." &&
+        itemId !== ".." &&
+        !/^__.*__$/.test(itemId)
       );
   }
 }

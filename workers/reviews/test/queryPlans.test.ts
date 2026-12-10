@@ -104,6 +104,39 @@ describe("query plans", () => {
     expect(fullScans, details.join("\n")).toEqual([]);
   });
 
+  /** Comment pages, /v1/me lists and the summary: read in index order, never sorted whole. */
+  function orderedQueries(): [string, Query][] {
+    const list: [string, Query][] = [];
+    for (const sort of COMMENT_SORTS) {
+      for (const includeEpisodes of [false, true]) {
+        for (const stars of [null, 4]) {
+          for (const after of [null, sort === "newest" ? [1, 2] : [3, 1, 2]]) {
+            list.push([
+              `comments ${sort} episodes=${includeEpisodes} stars=${stars} cursor=${after !== null}`,
+              commentPage({ itemId: "p-1", includeEpisodes, sort, stars, after, limit: 21 }),
+            ]);
+          }
+        }
+      }
+    }
+    list.push(["reviews of user", reviewsOfUser("u")], ["votes of user", votesOfUser("u")], ["blocks of user", blocksOfUser("u")], ["summary", summaryRows()]);
+    return list;
+  }
+
+  it.each(orderedQueries())("%s sorts no more than one page", async (_name, query) => {
+    const { results } = await db
+      .prepare(`EXPLAIN QUERY PLAN ${query.sql}`)
+      .bind(...query.params)
+      .all<{ detail: string }>();
+    const details = results.map((row) => row.detail);
+    // A merged podcast page may sort the at most 2 x limit rows its two LIMITed sides return
+    // (each temp sort right after a scan of a subquery); any other temp sort reads every comment.
+    const unbounded = details.filter(
+      (detail, index) => detail.startsWith("USE TEMP B-TREE") && !/^SCAN \(subquery-\d+\)/.test(details[index - 1] ?? "")
+    );
+    expect(unbounded, details.join("\n")).toEqual([]);
+  });
+
   it("recomputes stats from one item's reviews only", async () => {
     const { results } = await db
       .prepare(

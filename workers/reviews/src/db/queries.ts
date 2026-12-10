@@ -17,13 +17,26 @@ export type CommentSort = "newest" | "helpful" | "stars_high" | "stars_low";
 
 export const COMMENT_SORTS: readonly CommentSort[] = ["newest", "helpful", "stars_high", "stars_low"];
 
-/** The sort key of each comment sort, in ORDER BY order; the last two are published_at and rowid. */
-const SORTS: Record<CommentSort, { order: string; first: string | null; firstAscending: boolean }> = {
-  newest: { order: "r.published_at DESC, r.rowid DESC", first: null, firstAscending: false },
-  helpful: { order: "r.helpful_count DESC, r.published_at DESC, r.rowid DESC", first: "r.helpful_count", firstAscending: false },
-  stars_high: { order: "r.rating DESC, r.published_at DESC, r.rowid DESC", first: "r.rating", firstAscending: false },
-  stars_low: { order: "r.rating ASC, r.published_at DESC, r.rowid DESC", first: "r.rating", firstAscending: true },
+/**
+ * Each comment sort, in ORDER BY order: an optional first key, then published_at and rowid, all in
+ * one direction so one index (migrations: reviews_item_status_*, reviews_parent_status_*) serves
+ * the order read forwards or backwards.
+ */
+const SORTS: Record<CommentSort, { first: string | null; descending: boolean }> = {
+  newest: { first: null, descending: true },
+  helpful: { first: "r.helpful_count", descending: true },
+  stars_high: { first: "r.rating", descending: true },
+  stars_low: { first: "r.rating", descending: false },
 };
+
+function orderOf(sort: CommentSort, rowId = "r.rowid"): string {
+  const { first, descending } = SORTS[sort];
+  const direction = descending ? "DESC" : "ASC";
+  return [first, "r.published_at", rowId]
+    .filter((key): key is string => key !== null)
+    .map((key) => `${key} ${direction}`)
+    .join(", ");
+}
 
 /** How many numbers a cursor of [sort] holds. */
 export function sortKeyLength(sort: CommentSort): number {
@@ -40,7 +53,9 @@ export function sortKeyOf(sort: CommentSort, row: { helpful_count: number; ratin
 
 /**
  * One page of published comments on an item; with [includeEpisodes], also on its episodes.
- * Keyset paging: rows strictly after [after] in the sort order.
+ * Keyset paging: rows strictly after [after] in the sort order. A merged podcast page reads at
+ * most `limit` rows from the podcast's own reviews and `limit` from its episodes', each in index
+ * order, and sorts only those; the result is the same as sorting everything.
  */
 export function commentPage(options: {
   itemId: string;
@@ -51,6 +66,7 @@ export function commentPage(options: {
   limit: number;
 }): Query {
   const sort = SORTS[options.sort];
+  const op = sort.descending ? "<" : ">";
   const params: (string | number | null)[] = [];
   const conditions = ["r.status = 'published'", "r.comment IS NOT NULL", "v.banned = 0"];
   if (options.stars !== null) {
@@ -59,9 +75,9 @@ export function commentPage(options: {
   }
   if (options.after) {
     const [a, b, c] = options.after;
-    const tail = "(r.published_at < ? OR (r.published_at = ? AND r.rowid < ?))";
+    const tail = `(r.published_at ${op} ? OR (r.published_at = ? AND r.rowid ${op} ?))`;
     if (sort.first) {
-      conditions.push(`(${sort.first} ${sort.firstAscending ? ">" : "<"} ? OR (${sort.first} = ? AND ${tail}))`);
+      conditions.push(`(${sort.first} ${op} ? OR (${sort.first} = ? AND ${tail}))`);
       params.push(a, a, b, b, c);
     } else {
       conditions.push(tail);
@@ -71,20 +87,22 @@ export function commentPage(options: {
   const where = conditions.join(" AND ");
   const columns = `${REVIEW_COLUMNS}, p.reviews_off AS parent_reviews_off`;
   const from = `${REVIEW_FROM} LEFT JOIN items p ON p.item_id = r.parent_id`;
+  const order = orderOf(options.sort);
   if (!options.includeEpisodes) {
     return {
-      sql: `SELECT ${columns} FROM ${from} WHERE r.item_id = ? AND ${where} ORDER BY ${sort.order} LIMIT ?`,
+      sql: `SELECT ${columns} FROM ${from} WHERE r.item_id = ? AND ${where} ORDER BY ${order} LIMIT ?`,
       params: [options.itemId, ...params, options.limit],
     };
   }
-  // Two index searches joined by UNION ALL, rather than an OR the planner may scan for.
+  // Two index walks, each stopped at LIMIT, rather than an OR the planner may scan for; only
+  // their 2 x limit rows are sorted together.
   return {
     sql: `SELECT * FROM (
-        SELECT ${columns} FROM ${from} WHERE r.item_id = ? AND ${where}
+        SELECT * FROM (SELECT ${columns} FROM ${from} WHERE r.item_id = ? AND ${where} ORDER BY ${order} LIMIT ?)
         UNION ALL
-        SELECT ${columns} FROM ${from} WHERE r.parent_id = ? AND ${where}
-      ) r ORDER BY ${sort.order.replace(/r\.rowid/g, "r.row_id")} LIMIT ?`,
-    params: [options.itemId, ...params, options.itemId, ...params, options.limit],
+        SELECT * FROM (SELECT ${columns} FROM ${from} WHERE r.parent_id = ? AND ${where} ORDER BY ${order} LIMIT ?)
+      ) r ORDER BY ${orderOf(options.sort, "r.row_id")} LIMIT ?`,
+    params: [options.itemId, ...params, options.limit, options.itemId, ...params, options.limit, options.limit],
   };
 }
 
@@ -99,14 +117,25 @@ export function episodeStats(podcastId: string, limit: number): Query {
   };
 }
 
-/** Star counts of every rated book and podcast, for GET /v1/summary. */
+/** Most podcasts GET /v1/summary returns: podcasts come from an open catalogue, books do not. */
+export const SUMMARY_PODCAST_CAP = 2000;
+
+const RATING_TOTAL = "(s.stars_1 + s.stars_2 + s.stars_3 + s.stars_4 + s.stars_5)";
+
+/**
+ * Star counts for GET /v1/summary: every rated book, and the SUMMARY_PODCAST_CAP podcasts with
+ * the most counted ratings (ties: most recently updated), read in the order of item_stats_rank.
+ */
 export function summaryRows(): Query {
+  const columns = "s.item_id, s.stars_1, s.stars_2, s.stars_3, s.stars_4, s.stars_5, i.category_id, i.reviews_off";
   return {
-    sql: `SELECT s.item_id, s.stars_1, s.stars_2, s.stars_3, s.stars_4, s.stars_5, i.category_id, i.reviews_off
-          FROM item_stats s LEFT JOIN items i ON i.item_id = s.item_id
-          WHERE s.item_type IN ('book', 'podcast')
-            AND (s.stars_1 + s.stars_2 + s.stars_3 + s.stars_4 + s.stars_5) > 0`,
-    params: [],
+    sql: `SELECT ${columns} FROM item_stats s LEFT JOIN items i ON i.item_id = s.item_id
+          WHERE s.item_type = 'book' AND ${RATING_TOTAL} > 0
+          UNION ALL
+          SELECT * FROM (SELECT ${columns} FROM item_stats s LEFT JOIN items i ON i.item_id = s.item_id
+            WHERE s.item_type = 'podcast' AND ${RATING_TOTAL} > 0 AND COALESCE(i.reviews_off, 0) = 0
+            ORDER BY ${RATING_TOTAL} DESC, s.updated_at DESC LIMIT ?)`,
+    params: [SUMMARY_PODCAST_CAP],
   };
 }
 
@@ -143,25 +172,35 @@ export function latestPage(options: { types: string[] | null; after: [number, st
   };
 }
 
-/** Every review of one user, with its item, for GET /v1/me. */
+/** Caps on the lists of GET /v1/me (API.md). */
+export const ME_REVIEWS_CAP = 2000;
+export const ME_VOTES_CAP = 2000;
+export const ME_BLOCKS_CAP = 1000;
+
+/** One user's most recent reviews, with their items, for GET /v1/me; tombstones left out. */
 export function reviewsOfUser(uid: string): Query {
   return {
-    sql: `SELECT ${REVIEW_COLUMNS} FROM ${REVIEW_FROM} WHERE r.uid = ? ORDER BY r.updated_at DESC`,
-    params: [uid],
+    sql: `SELECT ${REVIEW_COLUMNS} FROM ${REVIEW_FROM} WHERE r.uid = ? AND r.status <> 'deleted'
+          ORDER BY r.updated_at DESC LIMIT ?`,
+    params: [uid, ME_REVIEWS_CAP],
   };
 }
 
-/** Helpful votes one user cast, as the reviewer ids they voted for. */
+/** One user's most recent helpful votes on comments still published, as reviewer ids. */
 export function votesOfUser(uid: string): Query {
   return {
-    sql: `SELECT t.item_id, v.reviewer_id FROM votes t JOIN reviewers v ON v.uid = t.review_uid
-          WHERE t.voter_uid = ? ORDER BY t.created_at`,
-    params: [uid],
+    sql: `SELECT t.item_id, v.reviewer_id FROM votes t
+          JOIN reviews r ON r.item_id = t.item_id AND r.uid = t.review_uid
+            AND r.status = 'published' AND r.comment IS NOT NULL
+          JOIN reviewers v ON v.uid = t.review_uid
+          WHERE t.voter_uid = ? ORDER BY t.created_at DESC LIMIT ?`,
+    params: [uid, ME_VOTES_CAP],
   };
 }
 
+/** One user's most recent blocks. */
 export function blocksOfUser(uid: string): Query {
-  return { sql: "SELECT reviewer_id FROM blocks WHERE uid = ? ORDER BY created_at", params: [uid] };
+  return { sql: "SELECT reviewer_id FROM blocks WHERE uid = ? ORDER BY created_at DESC LIMIT ?", params: [uid, ME_BLOCKS_CAP] };
 }
 
 /** Whether a user has a published comment now: decides hold mode `first`. */
@@ -218,7 +257,7 @@ export function openFlagsOfItems(itemIds: string[]): Query {
 export function heldNamesPage(after: number[] | null, limit: number): Query {
   const keyset = after ? " AND (name_changed_at > ? OR (name_changed_at = ? AND rowid > ?))" : "";
   return {
-    sql: `SELECT rowid AS row_id, *, (SELECT COUNT(*) FROM reviews r WHERE r.uid = reviewers.uid) AS review_count
+    sql: `SELECT rowid AS row_id, *, (SELECT COUNT(*) FROM reviews r WHERE r.uid = reviewers.uid AND r.status <> 'deleted') AS review_count
           FROM reviewers WHERE name_status = 'held'${keyset}
           ORDER BY name_changed_at ASC, rowid ASC LIMIT ?`,
     params: after ? [after[0], after[0], after[1], limit] : [limit],
@@ -229,7 +268,7 @@ export function heldNamesPage(after: number[] | null, limit: number): Query {
 export function bannedPage(after: number[] | null, limit: number): Query {
   const keyset = after ? " AND (banned_at < ? OR (banned_at = ? AND rowid < ?))" : "";
   return {
-    sql: `SELECT rowid AS row_id, *, (SELECT COUNT(*) FROM reviews r WHERE r.uid = reviewers.uid) AS review_count
+    sql: `SELECT rowid AS row_id, *, (SELECT COUNT(*) FROM reviews r WHERE r.uid = reviewers.uid AND r.status <> 'deleted') AS review_count
           FROM reviewers WHERE banned = 1${keyset}
           ORDER BY banned_at DESC, rowid DESC LIMIT ?`,
     params: after ? [after[0], after[0], after[1], limit] : [limit],
@@ -264,13 +303,14 @@ export function queueCounts(): Query {
 /** One reviewer's reviews for the portal, newest first. */
 export function reviewsOfReviewer(uid: string, limit: number): Query {
   return {
-    sql: `SELECT ${REVIEW_COLUMNS} FROM ${REVIEW_FROM} WHERE r.uid = ? ORDER BY r.updated_at DESC LIMIT ?`,
+    sql: `SELECT ${REVIEW_COLUMNS} FROM ${REVIEW_FROM} WHERE r.uid = ? AND r.status <> 'deleted'
+          ORDER BY r.updated_at DESC LIMIT ?`,
     params: [uid, limit],
   };
 }
 
 export function reviewCountOf(uid: string): Query {
-  return { sql: "SELECT COUNT(*) AS n FROM reviews WHERE uid = ?", params: [uid] };
+  return { sql: "SELECT COUNT(*) AS n FROM reviews WHERE uid = ? AND status <> 'deleted'", params: [uid] };
 }
 
 /** The distinct items a user reviewed, for recomputing their stats. */

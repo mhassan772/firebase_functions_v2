@@ -1,6 +1,14 @@
-import { batchGet, decodeFields, documentName, FirestoreFields, timestampMillis } from "../../../get-urls/src/google/firestore";
+import {
+  batchGet,
+  decodeFields,
+  documentName,
+  FirestoreError,
+  FirestoreFields,
+  timestampMillis,
+} from "../../../get-urls/src/google/firestore";
 import { Env } from "../env";
 import { ApiError } from "../http";
+import { logError } from "../log";
 import { ItemType } from "../ids";
 
 /** What a write needs to know about the user and the item, read in one batchGet. */
@@ -70,12 +78,20 @@ export function bookFactsFrom(fields: FirestoreFields): BookFacts {
   };
 }
 
-async function read(env: Env, paths: string[]): Promise<Map<string, FirestoreFields | null>> {
+/**
+ * Reads [paths] in one batchGet. With [badPathIsMissingItem], a 400 (a document id Firestore
+ * refuses, which only the caller-supplied book id can be) is item_not_found. The error body names
+ * document paths, which hold uids, so only its status is logged.
+ */
+async function read(env: Env, paths: string[], badPathIsMissingItem = false): Promise<Map<string, FirestoreFields | null>> {
   try {
     const byName = await batchGet(env, paths.map((path) => documentName(env, path)));
     return new Map(paths.map((path) => [path, byName.get(documentName(env, path)) ?? null]));
   } catch (error) {
-    throw new ApiError("upstream_unavailable", `Firestore read failed: ${String(error).slice(0, 200)}`);
+    const status = error instanceof FirestoreError ? error.status : null;
+    logError("firestore.read_failed", { status, grpcStatus: error instanceof FirestoreError ? error.grpcStatus : null });
+    if (badPathIsMissingItem && status === 400) throw new ApiError("item_not_found", "No such book.");
+    throw new ApiError("upstream_unavailable", "Could not read Firestore. Try again.");
   }
 }
 
@@ -104,7 +120,7 @@ export async function readUserFacts(
       if (item.withBook) paths.push(`books/${item.itemId}`);
     }
   }
-  const docs = await read(env, paths);
+  const docs = await read(env, paths, item?.type === "book");
   const facts: UserFacts = {
     premium: masterSaysPremium(docs.get(master), nowMs),
     totalSeconds: numberField(docs.get(totals), "totalSeconds"),

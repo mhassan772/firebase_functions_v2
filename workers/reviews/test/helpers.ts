@@ -74,6 +74,10 @@ export interface World {
   /** Answer the podcast API gives every call, when set. */
   podcastStatus?: number;
   firestoreDown?: boolean;
+  /** HTTP status every batchGet answers with, when set (with a body naming document paths). */
+  firestoreStatus?: number;
+  /** Runs inside every batchGet, between a handler's first D1 reads and its write batch. */
+  onFirestoreRead?: () => Promise<void>;
   podcastCalls: string[];
   podcastAuth: (string | null)[];
 }
@@ -112,6 +116,11 @@ export function installFakes(world: World, key: SigningKey): void {
     }
     if (url.endsWith("documents:batchGet")) {
       if (world.firestoreDown) return new Response("down", { status: 503 });
+      if (world.firestoreStatus) {
+        const error = { error: { status: "INVALID_ARGUMENT", message: `bad name ${body.documents[0]}` } };
+        return Response.json(error, { status: world.firestoreStatus });
+      }
+      await world.onFirestoreRead?.();
       return Response.json(
         body.documents.map((name: string) => {
           const fields = world.docs[name.slice(DOCS.length + 1)];
@@ -210,6 +219,8 @@ export interface CallOptions {
   appCheck?: boolean | string;
   headers?: Record<string, string>;
   auth?: string;
+  /** The token's `iat` in seconds; it expires an hour later. Default: a minute ago. */
+  issuedAt?: number;
 }
 
 /** Calls the Worker as [uid] (a signed-in user by default) and returns status, body and headers. */
@@ -221,7 +232,7 @@ export async function call(harness: Harness, method: string, path: string, optio
   } else if (uid !== null) {
     const token = await signIdToken(harness.key, {
       uid,
-      iat: Math.floor(Date.now() / 1000) - 60,
+      iat: options.issuedAt ?? Math.floor(Date.now() / 1000) - 60,
       signInProvider: options.anonymous ? "anonymous" : "google.com",
     });
     headers.authorization = `Bearer ${token}`;
