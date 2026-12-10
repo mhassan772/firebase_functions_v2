@@ -1,0 +1,114 @@
+# Reviews Worker. The top level is production; `[env.staging]` is the test copy with its own
+# database. Wrangler environments inherit neither vars nor bindings, so each is repeated there.
+name = "mantooq-reviews"
+main = "src/index.ts"
+compatibility_date = "2026-10-01"
+
+# workers.dev hosts are blocked by some ISPs, so the Worker is served only from its custom domain.
+workers_dev = false
+
+[[routes]]
+pattern = "reviews.good-storage.click"
+custom_domain = true
+
+# Writes read Firestore and Identity Toolkit, so run near Google and D1 rather than the user.
+[placement]
+mode = "smart"
+
+[observability]
+enabled = true
+
+# The sign-in and Firestore code is imported from ../get-urls/src, whose files import `jose` from
+# their own folder. This points them at this Worker's copy, so get-urls needs no install here.
+[alias]
+"jose" = "./node_modules/jose"
+
+# Daily: deletes daily_counts and item_day_counts rows older than they are needed.
+[triggers]
+crons = ["41 3 * * *"]
+
+[vars]
+FIREBASE_PROJECT_ID = "mantooq-test"
+FIREBASE_PROJECT_NUMBER = "1008654973131"
+PODCAST_API_URL = "https://podcasts.mantooq.com"
+# Browser origins allowed on /admin routes, comma-separated: the portal and its dev servers.
+ADMIN_ORIGINS = "https://d3qwy1twl6zl5o.cloudfront.net,http://localhost:5173,http://localhost:5174"
+# Comma-separated portal roles (users_adminv2) allowed on /admin routes.
+ADMIN_ROLES = "admin"
+GATE_TOTAL_SECONDS = "36000"
+GATE_ITEM_SECONDS = "600"
+FLAG_HIDE_COUNT = "3"
+REJECTED_FLAGS_LIMIT = "3"
+MAX_COMMENT_CHARS = "1000"
+MAX_NAME_CHARS = "30"
+DAILY_COMMENTS = "10"
+DAILY_VOTES = "100"
+DAILY_FLAGS = "20"
+NAME_CHANGE_DAYS = "30"
+MIN_RATINGS_FOR_AVERAGE = "5"
+LEVEL_REFRESH_DAYS = "7"
+# Burst pause: an item is paused when its new ratings today reach BURST_MIN_RATINGS and
+# BURST_FACTOR times its average per day over the previous BURST_BASELINE_DAYS days.
+BURST_MIN_RATINGS = "20"
+BURST_FACTOR = "5"
+BURST_BASELINE_DAYS = "14"
+
+# Google's securetoken signing keys, shared with get-urls, whose cron keeps them filled.
+[[kv_namespaces]]
+binding = "GOOGLE_KEYS"
+id = "31f30d1dfcbf489bbb0b4911d39079d7"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "mantooq-reviews"
+database_id = "21dc243e-7dea-4e45-aed2-a98a59227554"
+migrations_dir = "migrations"
+
+# Secrets, set with `wrangler secret put <NAME>` (add `--env staging` for the test copy):
+# - GOOGLE_SERVICE_ACCOUNT: the JSON key of a service account with Cloud Datastore User and
+#   Firebase Authentication Viewer only. The get-urls account has exactly these roles.
+# - SERVICE_KEY: the key the account-deletion function sends in X-Service-Key. Also in Secret
+#   Manager for that function.
+
+[env.staging]
+name = "mantooq-reviews-staging"
+workers_dev = false
+
+[[env.staging.routes]]
+pattern = "reviews-staging.good-storage.click"
+custom_domain = true
+
+[env.staging.triggers]
+crons = ["41 3 * * *"]
+
+[env.staging.vars]
+FIREBASE_PROJECT_ID = "mantooq-test"
+FIREBASE_PROJECT_NUMBER = "1008654973131"
+PODCAST_API_URL = "https://podcasts.mantooq.com"
+ADMIN_ORIGINS = "https://d3qwy1twl6zl5o.cloudfront.net,http://localhost:5173,http://localhost:5174"
+ADMIN_ROLES = "admin"
+GATE_TOTAL_SECONDS = "36000"
+GATE_ITEM_SECONDS = "600"
+FLAG_HIDE_COUNT = "3"
+REJECTED_FLAGS_LIMIT = "3"
+MAX_COMMENT_CHARS = "1000"
+MAX_NAME_CHARS = "30"
+DAILY_COMMENTS = "10"
+DAILY_VOTES = "100"
+DAILY_FLAGS = "20"
+NAME_CHANGE_DAYS = "30"
+MIN_RATINGS_FOR_AVERAGE = "5"
+LEVEL_REFRESH_DAYS = "7"
+BURST_MIN_RATINGS = "20"
+BURST_FACTOR = "5"
+BURST_BASELINE_DAYS = "14"
+
+[[env.staging.kv_namespaces]]
+binding = "GOOGLE_KEYS"
+id = "31f30d1dfcbf489bbb0b4911d39079d7"
+
+[[env.staging.d1_databases]]
+binding = "DB"
+database_name = "mantooq-reviews-staging"
+database_id = "1e356a98-b0ed-4fb7-8fb7-358a72579407"
+migrations_dir = "migrations"
