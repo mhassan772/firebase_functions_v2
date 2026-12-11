@@ -198,9 +198,13 @@ export function votesOfUser(uid: string): Query {
   };
 }
 
-/** One user's most recent blocks. */
+/** One user's most recent blocks, each with the blocked reviewer's name columns (null when the row is gone). */
 export function blocksOfUser(uid: string): Query {
-  return { sql: "SELECT reviewer_id FROM blocks WHERE uid = ? ORDER BY created_at DESC LIMIT ?", params: [uid, ME_BLOCKS_CAP] };
+  return {
+    sql: `SELECT b.reviewer_id, v.name, v.name_status FROM blocks b LEFT JOIN reviewers v ON v.reviewer_id = b.reviewer_id
+          WHERE b.uid = ? ORDER BY b.created_at DESC LIMIT ?`,
+    params: [uid, ME_BLOCKS_CAP],
+  };
 }
 
 /** Whether a user has a published comment now: decides hold mode `first`. */

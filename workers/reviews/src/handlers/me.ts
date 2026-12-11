@@ -11,7 +11,7 @@ import { levelFor } from "../level";
 import { logEvent, userTag } from "../log";
 import { codePoints, hasContact, hasLink, hitsReservedName, hitsWordList } from "../text";
 import { readUserFacts } from "../upstream/firestoreReads";
-import { ownReviewerView, ownReviewView } from "../views";
+import { blockedReviewerView, ownReviewerView, ownReviewView } from "../views";
 
 /**
  * GET /v1/me: everything the app mirrors. Creates the reviewer row on first call and refreshes
@@ -46,7 +46,7 @@ export async function getMe(ctx: Ctx): Promise<Reply> {
         itemId: row.item_id,
         reviewerId: row.reviewer_id,
       })),
-      blocks: (blocks.results as { reviewer_id: string }[]).map((row) => row.reviewer_id),
+      blocks: (blocks.results as { reviewer_id: string; name: string | null; name_status: string | null }[]).map(blockedReviewerView),
     },
   };
 }
@@ -145,8 +145,9 @@ export async function putOrDeleteBlock(ctx: Ctx): Promise<Reply> {
   const reviewerId = ctx.params[0];
   const block = ctx.request.method === "PUT";
   await checkAccountInForce(caller, ctx.env);
+  let target: ReviewerRow | null = null;
   if (block) {
-    const target = await reviewerByPublicId(ctx.db, reviewerId);
+    target = await reviewerByPublicId(ctx.db, reviewerId);
     if (!target) throw new ApiError("not_found", "No such reviewer.");
     if (target.uid === caller.uid) {
       throw new ApiError("invalid_request", "A reviewer cannot block themselves.", { field: "reviewerId" });
@@ -159,5 +160,6 @@ export async function putOrDeleteBlock(ctx: Ctx): Promise<Reply> {
     await ctx.db.prepare("DELETE FROM blocks WHERE uid = ?1 AND reviewer_id = ?2").bind(caller.uid, reviewerId).run();
   }
   logEvent(block ? "block.added" : "block.removed", { user: await userTag(caller.uid) });
-  return { body: { reviewerId, blocked: block } };
+  if (!block) return { body: { reviewerId, blocked: false } };
+  return { body: { reviewerId, blocked: true, reviewer: blockedReviewerView(target!) } };
 }

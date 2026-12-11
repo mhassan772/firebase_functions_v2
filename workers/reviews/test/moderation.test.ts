@@ -343,7 +343,7 @@ describe("caps", () => {
     expect(me.body.votes).toHaveLength(ME_VOTES_CAP);
     expect(me.body.votes[0].itemId).toBe(`b${count - 5}`);
     expect(me.body.blocks).toHaveLength(ME_BLOCKS_CAP);
-    expect(me.body.blocks[0]).toBe(`r_${ME_BLOCKS_CAP + 5}`);
+    expect(me.body.blocks[0]).toEqual({ reviewerId: `r_${ME_BLOCKS_CAP + 5}`, name: null });
   });
 
   it(`GET /v1/summary returns every rated book and the ${SUMMARY_PODCAST_CAP} most rated podcasts`, async () => {

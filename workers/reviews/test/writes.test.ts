@@ -671,12 +671,41 @@ describe("flags", () => {
 });
 
 describe("blocks", () => {
+  it("lists blocks newest first with the name the public sees: null when held, rejected, unset or gone", async () => {
+    for (const uid of ["named", "held", "rejected", "unnamed", "gone"]) await writer(h, uid, {});
+    await call(h, "PUT", "/v1/me/name", { uid: "named", body: { name: "أبو عمر" } });
+    await call(h, "PUT", "/v1/me/name", { uid: "held", body: { name: "أبو زيد" } });
+    await call(h, "PUT", "/v1/me/name", { uid: "rejected", body: { name: "أبو بكر" } });
+    await h.db.batch([
+      h.db.prepare("UPDATE reviewers SET name_status = 'held', pending_name = 'جديد' WHERE uid = 'held'"),
+      h.db.prepare("UPDATE reviewers SET name = NULL, name_status = 'rejected' WHERE uid = 'rejected'"),
+    ]);
+    const ids: Record<string, string> = {};
+    for (const [index, uid] of ["named", "held", "rejected", "unnamed", "gone"].entries()) {
+      ids[uid] = await reviewerIdOf(h.db, uid);
+      vi.setSystemTime(NOW.getTime() + index * 1000);
+      await call(h, "PUT", `/v1/blocks/${ids[uid]}`, { uid: "user-1" });
+    }
+    expect((await call(h, "PUT", `/v1/blocks/${ids.held}`, { uid: "user-1" })).body.reviewer).toEqual({ reviewerId: ids.held, name: null });
+    await h.db.prepare("DELETE FROM reviewers WHERE uid = 'gone'").run();
+    const blocks = (await call(h, "GET", "/v1/me", { uid: "user-1" })).body.blocks;
+    expect(blocks).toEqual([
+      { reviewerId: ids.gone, name: null },
+      { reviewerId: ids.unnamed, name: null },
+      { reviewerId: ids.rejected, name: null },
+      { reviewerId: ids.held, name: null },
+      { reviewerId: ids.named, name: "أبو عمر" },
+    ]);
+  });
+
   it("blocks and unblocks idempotently and lists blocks in /v1/me", async () => {
     await writer(h, "author", { "book-1": 900 });
     const reviewerId = await reviewerIdOf(h.db, "author");
-    expect((await call(h, "PUT", `/v1/blocks/${reviewerId}`, { uid: "user-1" })).body).toMatchObject({ blocked: true });
+    await call(h, "PUT", "/v1/me/name", { uid: "author", body: { name: "أبو عمر" } });
+    const blocked = await call(h, "PUT", `/v1/blocks/${reviewerId}`, { uid: "user-1" });
+    expect(blocked.body).toEqual({ reviewerId, blocked: true, reviewer: { reviewerId, name: "أبو عمر" }, switches: expect.any(Object) });
     await call(h, "PUT", `/v1/blocks/${reviewerId}`, { uid: "user-1" });
-    expect((await call(h, "GET", "/v1/me", { uid: "user-1" })).body.blocks).toEqual([reviewerId]);
+    expect((await call(h, "GET", "/v1/me", { uid: "user-1" })).body.blocks).toEqual([{ reviewerId, name: "أبو عمر" }]);
     expect((await call(h, "PUT", "/v1/blocks/r_missing", { uid: "user-1" })).body.error.code).toBe("not_found");
     expect((await call(h, "PUT", `/v1/blocks/${reviewerId}`, { uid: "author" })).body.error.code).toBe("invalid_request");
     await setSwitches(h.db, false, false);

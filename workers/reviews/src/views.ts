@@ -1,8 +1,16 @@
 import { ItemRow, ReviewerRow, ReviewJoinRow } from "./db/rows";
 
 /** The public name: none while a new name waits for an admin. */
-function publicName(row: { name: string | null; name_status: string }): string | null {
+export function publicName(row: { name: string | null; name_status: string }): string | null {
   return row.name_status === "held" ? null : row.name;
+}
+
+/** A blocked reviewer as the blocker sees it: the public name, or null when there is none. */
+export function blockedReviewerView(row: { reviewer_id: string; name: string | null; name_status: string | null }): Record<string, unknown> {
+  return {
+    reviewerId: row.reviewer_id,
+    name: row.name_status === null ? null : publicName({ name: row.name, name_status: row.name_status }),
+  };
 }
 
 /** The Comment shape of API.md. Never carries a uid or the listening total. */

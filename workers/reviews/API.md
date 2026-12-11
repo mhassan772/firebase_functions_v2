@@ -290,7 +290,7 @@ Signed-in users only. Everything the app mirrors locally. Creates the caller's r
   "gate": { "passes": true, "premium": false },
   "reviews": [ { "...": "Own review, with item" } ],
   "votes": [ { "itemId": "9b3a1c22-…", "reviewerId": "r_0a9d…" } ],
-  "blocks": ["r_51be…"]
+  "blocks": [ { "reviewerId": "r_51be…", "name": "أبو عمر" } ]
 }
 ```
 
@@ -298,9 +298,9 @@ Signed-in users only. Everything the app mirrors locally. Creates the caller's r
 |---|---|---|
 | `reviews` | `my_reviews` | `itemId` |
 | `votes` | `my_review_votes` | `itemId` + `reviewerId` |
-| `blocks` | `my_review_blocks` | `reviewerId` |
+| `blocks` | `my_review_blocks` (`reviewerId`, and a nullable `name`) | `reviewerId` |
 
-Caps: `reviews` holds the 2,000 most recently updated reviews; `votes` the 2,000 most recent votes on comments that are still published; `blocks` the 1,000 most recent blocks; each newest first. Within the caps each list is complete, so the app replaces its table with it. A deleted review is never listed, whatever is kept of it internally. `gate.passes` is the total gate only (premium or enough total listening); the item gate is decided per write. `gate.premium` is the subscription state the Worker read.
+Caps: `reviews` holds the 2,000 most recently updated reviews; `votes` the 2,000 most recent votes on comments that are still published; `blocks` the 1,000 most recent blocks; each newest first. Each block's `name` is exactly the name the public sees beside that reviewer's comments now: their approved name, or null when they have none, when it is held or rejected, or when the reviewer no longer exists. Within the caps each list is complete, so the app replaces its table with it. A deleted review is never listed, whatever is kept of it internally. `gate.passes` is the total gate only (premium or enough total listening); the item gate is decided per write. `gate.premium` is the subscription state the Worker read.
 
 Errors: `unauthenticated`, `guest_not_allowed`, `upstream_unavailable`, `method_not_allowed`, `internal`.
 
@@ -400,8 +400,16 @@ Errors: the list above, plus `invalid_item_id`, `upstream_unavailable`, `payload
 
 Blocks or unblocks a reviewer for the caller. No body. Always allowed, whatever the switches. Idempotent. The Worker does not filter blocked reviewers out of public reads; the app does, from `my_review_blocks`.
 
+PUT:
+
 ```json
-{ "switches": { "...": "" }, "reviewerId": "r_51be…", "blocked": true }
+{ "switches": { "...": "" }, "reviewerId": "r_51be…", "blocked": true, "reviewer": { "reviewerId": "r_51be…", "name": "أبو عمر" } }
+```
+
+`reviewer` is the same object `GET /v1/me` lists in `blocks`, so the app can show the name at once. DELETE:
+
+```json
+{ "switches": { "...": "" }, "reviewerId": "r_51be…", "blocked": false }
 ```
 
 Errors: `unauthenticated`, `guest_not_allowed`, `not_found` (PUT: no such reviewer), `invalid_request` (blocking oneself), `method_not_allowed`, `internal`.
