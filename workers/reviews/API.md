@@ -145,7 +145,7 @@ The same shape wherever a comment appears. Public routes return only `published`
 | `listenedSeconds` | int | The reviewer's listening on the item at their last write (for an episode, on its podcast). |
 | `finished` | bool | Books only can be true: the book is in the reviewer's finished list. |
 | `helpfulCount` | int | Helpful votes. |
-| `createdAt`, `updatedAt` | int | Milliseconds. |
+| `createdAt`, `updatedAt` | int | Milliseconds. A comment added to a star-only rating restarts `createdAt` (and its place among the newest), so a first comment is not `edited`. |
 | `edited` | bool | `updatedAt > createdAt`. |
 
 Context fields added by some routes:
@@ -352,7 +352,7 @@ Errors: `posting_off`, `unauthenticated`, `guest_not_allowed`, `invalid_request`
 
 Deletes the caller's review with its votes and flags, and recomputes the item's stats. Allowed when posting is off and when banned. Idempotent.
 
-When the review is held, hidden or removed, or was ever moderated (removed by an admin or hidden by flags, and not since published or restored), the Worker keeps an internal tombstone in its place: no text, never counted, never returned by any route. To the writer it is gone: `GET /v1/me` does not list it and a second `DELETE` answers `deleted: false`. A later comment on the item is held with `reedit`; a later star-only rating is published and counts. Account deletion removes tombstones too. No response ever carries a `deleted` status.
+When the review is held, hidden or removed, or was ever moderated (removed by an admin or hidden by flags, and not since published or restored), the Worker keeps an internal tombstone in its place: no text, never counted, never returned by any route. To the writer it is gone: `GET /v1/me` does not list it and a second `DELETE` answers `deleted: false`. A comment written straight over the tombstone is held with `reedit`. A later star-only rating is published, counts, and takes the tombstone's place; a comment after that is held with `reedit` only when the review was moderated (removed by an admin or hidden by flags, and not since published or restored), and otherwise follows the usual status rules. Account deletion removes tombstones too. No response ever carries a `deleted` status.
 
 Query: `type` (required, as in `GET /v1/items`).
 

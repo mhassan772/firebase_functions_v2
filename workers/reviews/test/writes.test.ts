@@ -370,6 +370,33 @@ describe("holding comments end to end", () => {
     expect(edited.body.review).toMatchObject({ status: "held", holdReason: "hold_all", rating: 3 });
   });
 
+  it("dates a comment added to a star-only rating from the comment, and does not mark it edited", async () => {
+    const stars = await put("user-1", "book-1", book(4));
+    vi.setSystemTime(NOW.getTime() + 3 * 86_400_000);
+    const added = await put("user-1", "book-1", book(4, "أضفت رأيي لاحقا"));
+    expect(added.body.review).toMatchObject({ status: "published", edited: false });
+    expect(added.body.review.createdAt).toBeGreaterThan(stars.body.review.createdAt);
+    const row = await reviewRow("book-1", "user-1");
+    expect(row.published_at).toBe(row.created_at);
+    expect(row.published_at).toBe(NOW.getTime() + 3 * 86_400_000);
+
+    vi.setSystemTime(NOW.getTime() + 4 * 86_400_000);
+    const edited = await put("user-1", "book-1", book(4, "نص معدل"));
+    expect(edited.body.review).toMatchObject({ edited: true, createdAt: added.body.review.createdAt });
+    // An edit keeps the comment's place among the newest.
+    expect((await reviewRow("book-1", "user-1")).published_at).toBe(row.published_at);
+  });
+
+  it("leaves a held first comment over a star-only rating with no publish time", async () => {
+    await put("user-1", "book-1", book(4));
+    await setSwitches(h.db, true, true, "all");
+    vi.setSystemTime(NOW.getTime() + 86_400_000);
+    const held = await put("user-1", "book-1", book(4, "حسن"));
+    expect(held.body.review).toMatchObject({ status: "held", holdReason: "hold_all" });
+    // Approval stamps it then, so it lists as new when it first becomes visible.
+    expect((await reviewRow("book-1", "user-1")).published_at).toBeNull();
+  });
+
   it("keeps one review per user and item, and marks it edited", async () => {
     const first = await put("user-1", "book-1", book(5, "أ"));
     vi.setSystemTime(NOW.getTime() + 60_000);

@@ -28,6 +28,9 @@ const KEPT = "(reviews.comment IS excluded.comment AND reviews.status <> 'delete
 const REEDIT = `(excluded.comment IS NOT NULL AND excluded.hold_reason IS NOT 'word_list'
   AND (reviews.moderated = 1 OR reviews.status IN ('hidden', 'removed', 'deleted')))`;
 
+/** A comment where the stored review had none: dated from this write, so it is not shown as edited. */
+const FIRST_COMMENT = "(reviews.comment IS NULL AND excluded.comment IS NOT NULL)";
+
 export type HoldReason = "word_list" | "reedit" | "hold_all" | "first_comment" | "app_check" | "burst";
 
 export interface StatusDecision {
@@ -221,7 +224,10 @@ export async function putReview(ctx: Ctx): Promise<Reply> {
   const changed =
     !live || live.rating !== rating || live.narration_rating !== narrationRating || (live.comment ?? null) !== comment;
   const updatedAt = changed ? ctx.now : live!.updated_at;
-  const publishedAt = decision.status === "published" ? (live?.published_at ?? ctx.now) : (live?.published_at ?? null);
+  // A comment added to a star-only rating is a new comment: it is dated and ordered from now, not from the stars.
+  const firstComment = !!live && live.comment === null && comment !== null;
+  const earlier = firstComment ? null : (live?.published_at ?? null);
+  const publishedAt = decision.status === "published" ? (earlier ?? ctx.now) : earlier;
   const counted = live ? live.counted : burstPaused ? 0 : 1;
   const itemKey = { itemId, itemType: type, parentId };
 
@@ -258,11 +264,14 @@ export async function putReview(ctx: Ctx): Promise<Reply> {
            hold_reason = CASE WHEN ${KEPT} THEN reviews.hold_reason WHEN ${REEDIT} THEN 'reedit'
              ELSE excluded.hold_reason END,
            removed_reason = CASE WHEN ${KEPT} THEN reviews.removed_reason ELSE excluded.removed_reason END,
-           published_at = CASE WHEN ${KEPT} OR ${REEDIT} THEN reviews.published_at ELSE excluded.published_at END,
+           published_at = CASE WHEN ${KEPT} THEN reviews.published_at
+             WHEN ${FIRST_COMMENT} THEN CASE WHEN ${REEDIT} THEN NULL ELSE excluded.published_at END
+             WHEN ${REEDIT} THEN reviews.published_at ELSE excluded.published_at END,
            restored_by_admin = CASE WHEN ${KEPT} THEN reviews.restored_by_admin ELSE 0 END,
            flag_count = CASE WHEN ${KEPT} THEN reviews.flag_count ELSE 0 END,
            counted = CASE WHEN reviews.status = 'deleted' THEN excluded.counted ELSE reviews.counted END,
-           created_at = CASE WHEN reviews.status = 'deleted' THEN excluded.created_at ELSE reviews.created_at END,
+           created_at = CASE WHEN reviews.status = 'deleted' OR ${FIRST_COMMENT} THEN excluded.created_at
+             ELSE reviews.created_at END,
            listened_seconds = excluded.listened_seconds, finished = excluded.finished,
            updated_at = excluded.updated_at`
       )
