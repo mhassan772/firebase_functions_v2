@@ -140,8 +140,11 @@ export function summaryRows(): Query {
 }
 
 /**
- * Items by their newest published comment, each with that comment, for GET /v1/latest. The
- * items come from item_stats; a row whose comment no longer matches has null review fields.
+ * Items by their newest published comment, each with that comment, for GET /v1/latest; [limit]
+ * counts items, not rows. The items come from item_stats; a row whose comment no longer matches
+ * has null review fields, and an item whose two newest comments share a time has a row for each.
+ * `has_other` is 1 when the item has a published comment besides its newest: for a podcast this
+ * includes its episodes' comments, except episodes with reviews off, as on the podcast's own page.
  */
 export function latestPage(options: { types: string[] | null; after: [number, string] | null; limit: number }): Query {
   const params: (string | number)[] = [];
@@ -153,13 +156,21 @@ export function latestPage(options: { types: string[] | null; after: [number, st
     params.push(...options.types);
   }
   if (options.after) {
-    conditions.push("(last_comment_at < ? OR (last_comment_at = ? AND item_id < ?))");
+    // The range on last_comment_at alone lets the index walk stop at LIMIT; written as an OR, the
+    // planner reads and sorts every older item. Every batch after a page's first has a cursor.
+    conditions.push("last_comment_at <= ? AND (last_comment_at < ? OR item_id < ?)");
     params.push(options.after[0], options.after[0], options.after[1]);
   }
   params.push(options.limit);
+  // The episode check runs only for a podcast whose own count does not already answer it, and
+  // stops at the first episode with a comment.
+  const hasOther = `CASE WHEN s.scount > 1 THEN 1 WHEN s.stype <> 'podcast' THEN 0
+            ELSE EXISTS (SELECT 1 FROM item_stats es LEFT JOIN items ei ON ei.item_id = es.item_id
+              WHERE es.parent_id = s.sid AND es.comment_count > 0 AND COALESCE(ei.reviews_off, 0) = 0) END`;
   return {
-    sql: `SELECT s.sid, s.sat, ${REVIEW_COLUMNS}, p.reviews_off AS parent_reviews_off, i.category_id AS item_category_id
-          FROM (SELECT item_id AS sid, last_comment_at AS sat FROM item_stats
+    sql: `SELECT s.sid, s.sat, ${hasOther} AS has_other, ${REVIEW_COLUMNS}, p.reviews_off AS parent_reviews_off,
+            i.category_id AS item_category_id
+          FROM (SELECT item_id AS sid, last_comment_at AS sat, item_type AS stype, comment_count AS scount FROM item_stats
                 WHERE ${conditions.join(" AND ")}
                 ORDER BY last_comment_at DESC, item_id DESC LIMIT ?) s
           LEFT JOIN reviews r ON r.item_id = s.sid AND r.status = 'published' AND r.published_at = s.sat
@@ -167,7 +178,7 @@ export function latestPage(options: { types: string[] | null; after: [number, st
           LEFT JOIN reviewers v ON v.uid = r.uid AND v.banned = 0
           LEFT JOIN items i ON i.item_id = s.sid
           LEFT JOIN items p ON p.item_id = i.parent_id
-          ORDER BY s.sat DESC, s.sid DESC`,
+          ORDER BY s.sat DESC, s.sid DESC, r.rowid ASC`,
     params,
   };
 }

@@ -27,7 +27,7 @@ import {
 import { startDb } from "./helpers";
 
 /** Tables D1 must never read whole; aliases the queries give them. */
-const CHECKED = new Set(["reviews", "votes", "flags", "item_stats", "r", "t", "s"]);
+const CHECKED = new Set(["reviews", "votes", "flags", "item_stats", "r", "t", "s", "es"]);
 
 function queries(): [string, Query][] {
   const list: [string, Query][] = [];
@@ -135,6 +135,18 @@ describe("query plans", () => {
       (detail, index) => detail.startsWith("USE TEMP B-TREE") && !/^SCAN \(subquery-\d+\)/.test(details[index - 1] ?? "")
     );
     expect(unbounded, details.join("\n")).toEqual([]);
+  });
+
+  /** Latest pages: items in index order, sorting only ties; episodes found through their podcast. */
+  it.each(queries().filter(([name]) => name.startsWith("latest")))("%s sorts only ties", async (_name, query) => {
+    const { results } = await db
+      .prepare(`EXPLAIN QUERY PLAN ${query.sql}`)
+      .bind(...query.params)
+      .all<{ detail: string }>();
+    const details = results.map((row) => row.detail);
+    expect(details.filter((detail) => detail === "USE TEMP B-TREE FOR ORDER BY"), details.join("\n")).toEqual([]);
+    expect(details.join("\n")).toMatch(/SEARCH item_stats USING INDEX item_stats_last_comment/);
+    expect(details.join("\n")).toMatch(/SEARCH es USING INDEX item_stats_parent \(parent_id=\?\)/);
   });
 
   it("recomputes stats from one item's reviews only", async () => {

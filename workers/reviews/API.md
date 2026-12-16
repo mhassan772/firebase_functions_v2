@@ -154,6 +154,8 @@ Context fields added by some routes:
 |---|---|---|
 | `episode` | `GET /v1/items/{podcastId}` on comments of its episodes | `{ "itemId": string, "title": string \| null }` |
 | `item` | `GET /v1/latest`, `GET /v1/me` | `{ "title": string \| null, "image": string \| null }` |
+| `publishedAt` | `GET /v1/latest` | int: milliseconds; when the comment was published, the time the list is ordered by. Later than `createdAt` for a comment an admin published after holding it. |
+| `hasOtherReviews` | `GET /v1/latest` | bool: the item has a published comment besides this one. For a podcast this includes its episodes' comments, except episodes with reviews off, as on the podcast's page. |
 
 ### Own review
 
@@ -256,7 +258,9 @@ Errors: `unauthenticated`, `invalid_request` (bad `type`, `sort`, `stars`, `limi
 
 ### `GET /v1/latest`
 
-Anonymous users allowed. The newest published comments, one per item: each item appears once, with its newest comment, ordered by that comment's time.
+Anonymous users allowed. The newest published comments, one per item: each item appears once, with its newest comment, ordered by that comment's `publishedAt`.
+
+One reviewer has at most 2 comments on each page: their third and later items are skipped, so one prolific reviewer cannot fill the list. The count starts again on every page, so the next page may show two more of theirs; paging needs nothing but the cursor. When two comments on an item share the newest time and the first is by a reviewer already at 2, the other is shown.
 
 | Query | Type | Default | Meaning |
 |---|---|---|---|
@@ -274,7 +278,7 @@ Anonymous users allowed. The newest published comments, one per item: each item 
 
 Reading off: `comments` `[]`.
 
-A page may hold fewer than `limit` comments (an item with reviews off, or whose newest comment just left, is skipped) while `nextCursor` is not null; page on `nextCursor`, never on page size.
+A page may hold fewer than `limit` comments while `nextCursor` is not null: an item is skipped when its reviews are off, its newest comment just left, or its reviewer already has 2 comments on the page, and one request reads at most 200 items. Page on `nextCursor`, never on page size. The cursor is the last item read, shown or skipped, so a skipped item never comes back on a later page and none is missed. `nextCursor` is null only when no items are left.
 
 Errors: `unauthenticated`, `invalid_request`, `bad_cursor`, `method_not_allowed`, `internal`.
 
