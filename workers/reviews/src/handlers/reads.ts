@@ -115,7 +115,25 @@ export async function getItem(ctx: Ctx): Promise<Reply> {
   return { body };
 }
 
-/** GET /v1/latest: one newest published comment per item, newest first. */
+/** Most comments one reviewer may hold on one page of GET /v1/latest. */
+const LATEST_PER_REVIEWER = 2;
+/** Items GET /v1/latest reads per query. */
+const LATEST_BATCH = 40;
+/** Most items one GET /v1/latest request reads, so a page of capped reviewers stays cheap. */
+const LATEST_MAX_ITEMS = 200;
+
+type LatestRow = ReviewJoinRow & {
+  sid: string;
+  sat: number;
+  has_other: number;
+  parent_reviews_off: number | null;
+  item_category_id: string | null;
+};
+
+/**
+ * GET /v1/latest: one newest published comment per item, newest first, at most
+ * LATEST_PER_REVIEWER from one reviewer per page.
+ */
 export async function getLatest(ctx: Ctx): Promise<Reply> {
   await verifyCaller(ctx.request, ctx.env);
   const typeParam = ctx.url.searchParams.get("type");
@@ -125,28 +143,55 @@ export async function getLatest(ctx: Ctx): Promise<Reply> {
   const limit = readLimit(ctx.url, 20, 50);
   const cursor = ctx.url.searchParams.get("cursor");
   const list = `latest:${typeParam ?? ""}`;
-  const after = cursor ? (decodeCursor(cursor, list, ["number", "string"]) as [number, string]) : null;
+  let after = cursor ? (decodeCursor(cursor, list, ["number", "string"]) as [number, string]) : null;
   if (!ctx.settings.readingEnabled) return { body: { comments: [], nextCursor: null } };
 
   const types = typeParam === "book" ? ["book"] : typeParam === "podcast" ? ["podcast", "episode"] : null;
-  const { results } = await prepare(ctx.db, latestPage({ types, after, limit })).all<
-    ReviewJoinRow & { sid: string; sat: number; parent_reviews_off: number | null; item_category_id: string | null }
-  >();
   const comments: Record<string, unknown>[] = [];
-  const seen = new Set<string>();
-  const items = new Set<string>();
-  let last: [number, string] | null = null;
-  for (const row of results) {
-    if (!items.has(row.sid)) {
-      items.add(row.sid);
-      last = [row.sat, row.sid];
+  // The cap counts this page only, on purpose: a full page of 20 holds at most 10% from one
+  // person, and paging needs no state beyond the cursor.
+  const perReviewer = new Map<string, number>();
+  let walked = 0;
+  let exhausted = false;
+  for (;;) {
+    const want = Math.min(LATEST_BATCH, LATEST_MAX_ITEMS - walked);
+    // One item more than is walked, to tell whether any are left without another query.
+    const { results } = await prepare(ctx.db, latestPage({ types, after, limit: want + 1 })).all<LatestRow>();
+    const groups: LatestRow[][] = [];
+    for (const row of results) {
+      const group = groups[groups.length - 1];
+      if (group && group[0].sid === row.sid) group.push(row);
+      else groups.push([row]);
     }
-    if (seen.has(row.sid) || row.reviewer_id === null || row.item_id === null) continue;
-    if (row.item_reviews_off === 1 || row.parent_reviews_off === 1) continue;
-    if (row.item_category_id !== null && ctx.settings.offCategories.includes(row.item_category_id)) continue;
-    seen.add(row.sid);
-    comments.push({ ...commentView(row), item: itemContext(row) });
+    let taken = 0;
+    for (const group of groups) {
+      if (taken === want || comments.length >= limit) break;
+      taken++;
+      walked++;
+      after = [group[0].sat, group[0].sid];
+      // Several rows when comments share the newest time; a later one stands in when the first
+      // is by a reviewer already at the cap.
+      const row = group.find(
+        (candidate) =>
+          candidate.reviewer_id !== null && (perReviewer.get(candidate.reviewer_id) ?? 0) < LATEST_PER_REVIEWER
+      );
+      if (!row || row.item_id === null) continue;
+      if (row.item_reviews_off === 1 || row.parent_reviews_off === 1) continue;
+      if (row.item_category_id !== null && ctx.settings.offCategories.includes(row.item_category_id)) continue;
+      perReviewer.set(row.reviewer_id, (perReviewer.get(row.reviewer_id) ?? 0) + 1);
+      comments.push({
+        ...commentView(row),
+        publishedAt: row.published_at,
+        hasOtherReviews: row.has_other === 1,
+        item: itemContext(row),
+      });
+    }
+    if (taken === groups.length && groups.length <= want) {
+      exhausted = true;
+      break;
+    }
+    if (comments.length >= limit || walked >= LATEST_MAX_ITEMS) break;
   }
-  const nextCursor = items.size >= limit && last ? encodeCursor(list, last) : null;
+  const nextCursor = !exhausted && after ? encodeCursor(list, after) : null;
   return { body: { comments, nextCursor } };
 }
