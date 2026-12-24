@@ -1,8 +1,11 @@
 import { admin } from "../../config/admin";
-import { STRIPE_WEB_SECRETS } from "../../config/constants";
+import { accountsSiteOrigin, STRIPE_WEB_SECRETS } from "../../config/constants";
 import { StripeGateway, stripeGatewayFromEnv } from "../../services/webSubscriptions/stripeGateway";
 import { WebSyncDeps } from "../../services/webSubscriptions/sync";
+import { LISTENER_TOTALS_COLLECTION } from "../../handlers/listenStatsHandlers";
 import { WebCallableDeps } from "../../handlers/webCallableCommon";
+import { WebHandoffDeps } from "../../handlers/webHandoffHandlers";
+import { isPremiumAccount } from "../../services/urlGrantsLedger";
 import { firestoreStoreCountry } from "../../services/storeCountry";
 import { firestoreWebPurchaseThrottle } from "../../services/webSubscriptions/purchaseThrottle";
 import { billingNotifier } from "../../services/webSubscriptions/billingEmails";
@@ -40,6 +43,7 @@ let callableDeps: Omit<WebCallableDeps, "gateway" | "publishableKey"> | undefine
 export function webCallableDeps(): WebCallableDeps {
   callableDeps ??= {
     firestore: admin.firestore(),
+    auth: admin.auth(),
     storeCountry: firestoreStoreCountry(() => admin.firestore()),
     throttle: firestoreWebPurchaseThrottle(() => admin.firestore()),
     now: () => new Date(),
@@ -49,5 +53,22 @@ export function webCallableDeps(): WebCallableDeps {
     ...callableDeps,
     gateway: stripeGatewayFromEnv(),
     publishableKey: process.env[STRIPE_WEB_SECRETS.publishableKey]?.trim() || undefined,
+  };
+}
+
+/** The live dependencies of the app-to-page handoff. */
+export function webHandoffDeps(): WebHandoffDeps {
+  const firestore = admin.firestore();
+  return {
+    firestore,
+    auth: admin.auth(),
+    now: () => new Date(),
+    gateway: stripeGatewayFromEnv(),
+    isPremium: isPremiumAccount,
+    async listenedSeconds(uid) {
+      const seconds = (await firestore.collection(LISTENER_TOTALS_COLLECTION).doc(uid).get()).get("totalSeconds");
+      return typeof seconds === "number" ? seconds : 0;
+    },
+    accountsOrigin: accountsSiteOrigin(),
   };
 }

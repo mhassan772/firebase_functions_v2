@@ -14,6 +14,8 @@ import { CallerContext, errorCodeOf, reasonOf, refusal } from "../utils/callable
 /** The five web purchase callables share these dependencies; the live set is in functions/webSubscriptions/deps.ts. */
 export interface WebCallableDeps {
   firestore: Firestore;
+  /** Reads the account behind a checkout pass; `admin.auth()` satisfies it. */
+  auth: { getUser(uid: string): Promise<{ email?: string; disabled: boolean }> };
   /** Undefined when the Stripe secret key is not configured. */
   gateway: StripeGateway | undefined;
   /** `STRIPE_WEB_PUBLISHABLE_KEY`, handed to the page by `getWebPlans`. */
@@ -67,6 +69,14 @@ export function callerEmail(context: WebCallerContext): string | undefined {
   return typeof email === "string" && email.includes("@") ? email : undefined;
 }
 
+/**
+ * Refuses `account_deleted` when the account has a tombstone: a deleted account may still hold a
+ * valid ID token for up to an hour.
+ */
+export async function assertNotDeleted(firestore: Firestore, uid: string): Promise<void> {
+  if ((await firestore.collection(DELETED_ACCOUNTS_COLLECTION).doc(uid).get()).exists) throw accountDeleted();
+}
+
 export interface WebGate {
   gateway: StripeGateway;
   config: WebPricingConfig;
@@ -82,19 +92,29 @@ export interface WebGate {
  * account (`account_deleted`). On a sandbox key only testers pass either way:
  * a test card must never unlock premium for anyone else.
  */
-export async function openWebGate(uid: string, deps: WebCallableDeps, options: { sales: boolean }): Promise<WebGate> {
+export async function openWebGate(
+  uid: string,
+  deps: Pick<WebCallableDeps, "firestore" | "gateway" | "prices">,
+  options: { sales: boolean }
+): Promise<WebGate> {
   const gateway = deps.gateway;
   const disabled = () => refusal("failed-precondition", "Web purchases are not available.", "sales_disabled");
   if (!gateway) throw disabled();
-  if (options.sales) {
-    // A deleted account may still hold a valid ID token for up to an hour.
-    const tombstone = await deps.firestore.collection(DELETED_ACCOUNTS_COLLECTION).doc(uid).get();
-    if (tombstone.exists) throw accountDeleted();
-  }
+  if (options.sales) await assertNotDeleted(deps.firestore, uid);
   const config = await readWebPricingConfig(deps.firestore);
   if (options.sales && !config.salesEnabled) throw disabled();
   if (!gateway.livemode && !config.testers.includes(uid)) throw disabled();
   return { gateway, config, prices: deps.prices ?? priceLookupFor(gateway) };
+}
+
+export function callerIp(context: WebCallerContext): string | undefined {
+  const ip = context.rawRequest?.ip;
+  return typeof ip === "string" && ip ? ip : undefined;
+}
+
+/** The refusal of a counter that is full; `limit` names the counter. */
+export function throttled(limit: string): functions.https.HttpsError {
+  return refusal("resource-exhausted", "Too many attempts. Try again later.", "throttled", { limit });
 }
 
 /** Counts one attempt that can reach Stripe with a card, by uid and by the caller's IP. */
@@ -103,15 +123,11 @@ export async function consumeWebThrottle(
   uid: string,
   context: WebCallerContext
 ): Promise<void> {
-  const ip = typeof context.rawRequest?.ip === "string" && context.rawRequest.ip ? context.rawRequest.ip : undefined;
   try {
-    await deps.throttle.consume({ uid, ip, nowMs: deps.now().getTime() });
+    await deps.throttle.consume({ uid, ip: callerIp(context), nowMs: deps.now().getTime() });
   } catch (error) {
     if (error instanceof WebPurchaseThrottledError) {
-      throw new functions.https.HttpsError("resource-exhausted", "Too many attempts. Try again tomorrow.", {
-        reason: "throttled",
-        limit: error.reason,
-      });
+      throw throttled(error.reason);
     }
     throw error;
   }

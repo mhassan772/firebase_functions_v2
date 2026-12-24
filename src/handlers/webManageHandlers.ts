@@ -44,6 +44,7 @@ import {
 import { idOf, isResourceMissing, shortId, StripeGateway, stripeErrorCode } from "../services/webSubscriptions/stripeGateway";
 import { chargeOfInvoice, servicePeriodEnd, syncWebEntitlement, WebSyncDeps } from "../services/webSubscriptions/sync";
 import { hasAppCheck, refusal, requireCaller } from "../utils/callableAuth";
+import { resolveWebBuyer } from "./webBuyer";
 import {
   cardDeclined,
   categoryOfLastError,
@@ -72,6 +73,7 @@ import {
 import {
   abandonOlderPending,
   awaitSettled,
+  createFailure,
   createLifetimeInvoice,
   createLockedEntry,
   readBillingState,
@@ -137,8 +139,8 @@ export async function handleGetWebSubscription(
   const operationId = crypto.randomUUID();
   const state = { stage: "validate" };
   try {
-    const uid = requireCaller(context, { allowAnonymous: false, withReason: true });
-    readRequestObject(data, []);
+    const { uid, pass } = await resolveWebBuyer(data, context, deps);
+    readRequestObject(data, ["pass"]);
     state.stage = "gate";
     const gate = await openWebGate(uid, deps, { sales: false });
     const { gateway } = gate;
@@ -192,7 +194,8 @@ export async function handleGetWebSubscription(
             result.amount = item.price.unit_amount;
             result.currency = item.price.currency;
           }
-          const card = await cardOf(gateway, idOf(subscription.default_payment_method as string | { id: string } | null), customerId);
+          // A pass is only for buying: whoever holds the link is not shown the account's saved card.
+          const card = pass ? undefined : await cardOf(gateway, idOf(subscription.default_payment_method as string | { id: string } | null), customerId);
           if (card) result.card = card;
         }
       }
@@ -230,7 +233,7 @@ async function cardOf(gateway: StripeGateway, paymentMethodId: string | undefine
 
 export type ManageWebSubscriptionResult =
   | { status: "succeeded" }
-  | { status: "reprice"; quote: WebQuote }
+  | { status: "reprice"; quote: Omit<WebQuote, "discount"> }
   | { status: "requires_action"; setupIntentId: string; clientSecret: string }
   | { clientSecret: string; purchaseId?: string }
   | SwitchResult
@@ -1325,12 +1328,10 @@ async function buyLifetime(
     throw error;
   }
 
-  const created = await createLifetimeInvoice(
-    ctx,
-    entry,
-    plan.price,
-    plan.quote.credit > 0 ? { amount: plan.quote.credit, description: plan.description } : undefined
-  );
+  const credit = plan.quote.credit > 0 ? { credit: { amount: plan.quote.credit, description: plan.description } } : {};
+  const created = await createLifetimeInvoice(ctx, entry, plan.price, credit).catch(async (error) => {
+    throw await createFailure(ctx, purchaseId, error);
+  });
   const charged = invoiceAmounts(created.invoice!);
   entry.stripe.invoiceId = created.invoiceId;
   entry.stripe.paymentIntentId = created.paymentIntentId;

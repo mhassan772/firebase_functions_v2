@@ -62,6 +62,18 @@ export const WEB_CORS_ALLOWED_ORIGINS = [
   "https://mantooq-web.onrender.com",
 ];
 
+// Where the app sends a buyer to check out.
+export const ACCOUNTS_SITE_ORIGIN = "https://accounts.mantooq.com";
+
+/**
+ * `ACCOUNTS_SITE_ORIGIN`, or the environment variable of the same name under the Functions
+ * emulator. Deployed, the variable is ignored: links carry a one-time code, so a wrong value
+ * would hand buyers' codes to another site.
+ */
+export function accountsSiteOrigin(env: NodeJS.ProcessEnv = process.env): string {
+  return (env.FUNCTIONS_EMULATOR === "true" && env.ACCOUNTS_SITE_ORIGIN?.trim()) || ACCOUNTS_SITE_ORIGIN;
+}
+
 // Account emails (password reset, verification, email change) are sent by our own callables,
 // because Firebase refuses edits to this project's Auth templates and action URL. Their links
 // open this page instead of Firebase's, which reads only `mode`, `oobCode` and `lang`.

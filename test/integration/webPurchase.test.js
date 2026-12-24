@@ -183,7 +183,9 @@ describe("getWebPlans", () => {
       storeSubscription: null,
       blockers: [],
       premium: [],
+      serverNow: plans.serverNow,
     });
+    assert.ok(Math.abs(plans.serverNow - Date.now()) < 60_000);
     assert.deepEqual(creates(env.fake), [], "nothing is created");
   });
 
@@ -333,7 +335,7 @@ describe("startWebPurchase", () => {
     const { result } = await buy(env, "web_yearly", { acceptedTotal: 1 });
     assert.deepEqual(result, {
       status: "reprice",
-      quote: { plan: "web_yearly", tier: "standard", amount: 4999, tax: 0, total: 4999, currency: "usd", reason: "price_changed" },
+      quote: { plan: "web_yearly", tier: "standard", amount: 4999, discount: 0, tax: 0, total: 4999, currency: "usd", reason: "price_changed" },
     });
     assert.deepEqual(creates(env.fake), []);
     assert.equal(env.fake.callNames().includes("updateCustomer"), false);
@@ -347,7 +349,7 @@ describe("startWebPurchase", () => {
     const first = await handleStartWebPurchase(request, caller(), env.deps);
     assert.deepEqual(first, {
       status: "reprice",
-      quote: { plan: "web_yearly", tier: "standard", amount: 4999, tax: 0, total: 4999, currency: "usd", reason: "card_country" },
+      quote: { plan: "web_yearly", tier: "standard", amount: 4999, discount: 0, tax: 0, total: 4999, currency: "usd", reason: "card_country" },
     });
     assert.deepEqual(creates(env.fake), []);
     assert.deepEqual(await ledgerDocs(), []);
@@ -375,7 +377,7 @@ describe("startWebPurchase", () => {
     const token = env.fake.addToken({ country: "CA", billing: { country: "CA", state: "ON" } });
     const request = { plan: "web_yearly", confirmationToken: token, acceptedTotal: 4999 };
     const first = await handleStartWebPurchase(request, caller(), env.deps);
-    assert.deepEqual(first.quote, { plan: "web_yearly", tier: "standard", amount: 4999, tax: 650, total: 5649, currency: "usd", reason: "tax" });
+    assert.deepEqual(first.quote, { plan: "web_yearly", tier: "standard", amount: 4999, discount: 0, tax: 650, total: 5649, currency: "usd", reason: "tax" });
     assert.deepEqual(creates(env.fake), []);
     const second = await handleStartWebPurchase({ ...request, acceptedTotal: 5649 }, caller(), env.deps);
     assert.equal(second.status, "succeeded");
@@ -386,7 +388,7 @@ describe("startWebPurchase", () => {
 
     const both = await setup({ config: { taxEnabled: true }, taxFor, known: { appReport: "EG", storePurchase: [] } });
     const quote = (await buy(both, "web_yearly", { uid: OTHER, acceptedTotal: 1999, token: { country: "CA", billing: { country: "CA", postal_code: "M5V 3L9" } } })).result.quote;
-    assert.deepEqual(quote, { plan: "web_yearly", tier: "standard", amount: 4999, tax: 650, total: 5649, currency: "usd", reason: "both" });
+    assert.deepEqual(quote, { plan: "web_yearly", tier: "standard", amount: 4999, discount: 0, tax: 650, total: 5649, currency: "usd", reason: "both" });
   });
 
   test("billing address: no country, or Canada without a province or postal code while taxed, is incomplete; billingState fills the province", async () => {
@@ -1468,6 +1470,15 @@ describe("upgrade to lifetime", () => {
     const line = fake.state.invoices.get(invoiceId).lines.data.reduce((latest, row) => (row.period.end > (latest?.period.end ?? 0) && row.amount > 0 ? row : latest), undefined);
     return Math.floor((line.amount * (line.period.end - fake.nowSec)) / (line.period.end - line.period.start));
   };
+
+  test("an invoice Stripe refuses to finalize: abandoned at once, no draft left, and the next attempt goes through", async () => {
+    const { env } = await subscribed();
+    const { quote } = await manage(env, { action: "quote_lifetime" });
+    env.fake.failures.set("finalizeInvoice", Object.assign(new Error("refused"), { type: "StripeInvalidRequestError", code: "invoice_not_editable" }));
+    await refused(buyCall(env, quote), "failed-precondition", "purchase_not_started");
+    assert.deepEqual(lifetimeInvoices(env.fake), []);
+    assert.equal((await buyCall(env, quote)).status, "succeeded");
+  });
 
   test("the quote: the lifetime price, the unused time of the paid period as a credit, the total and the card; nothing written", async () => {
     const { env, sub } = await subscribed();

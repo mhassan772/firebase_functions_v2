@@ -63,8 +63,18 @@ export const FIELD_KEYED_COLLECTIONS: readonly { collection: string; field: stri
   { collection: "auto_reported_issues", field: "userId" },
   { collection: "shared_collections", field: "ownerUid" },
   { collection: "content_reports", field: "uid" },
+  // Campaign discounts, and the one-time codes and checkout passes of the app-to-page handoff.
+  { collection: "web_offer_grants", field: "uid" },
+  { collection: "web_handoff_codes", field: "uid" },
+  { collection: "web_checkout_passes", field: "uid" },
   // Older user documents whose id is not the uid.
   { collection: "users", field: "id" },
+];
+
+/** Shared documents that list uids in an array, found by it; only the uid is removed. */
+export const UID_ARRAY_COLLECTIONS: readonly { collection: string; field: string }[] = [
+  // The testers of a campaign's test copy.
+  { collection: "inapp_campaigns", field: "testers" },
 ];
 
 /** Where `url_grants/{uid}.devices` points: one document per device, shared by every guest on it. */
@@ -104,11 +114,12 @@ export const PAYMENT_REQUEST_ANONYMISED_FIELD = "anonymised_at";
 
 /**
  * Web purchases, kept with the uid removed: like the manual requests, they are the record of
- * money received. They hold no email, name, card number or address line to begin with.
+ * money received. They hold no email, name, card number or address line to begin with. `offer`
+ * goes too, since its grant's id contains the uid; `discount` and `campaignId` stay.
  */
 export const WEB_PURCHASES_COLLECTION = "web_purchases";
 export const WEB_PURCHASE_UID_FIELD = "uid";
-export const WEB_PURCHASE_STRIPPED_FIELDS = ["uid"] as const;
+export const WEB_PURCHASE_STRIPPED_FIELDS = ["uid", "offer"] as const;
 
 /**
  * The account's Stripe customer ids, keyed by uid. Deleted only once the web subscription step
@@ -116,7 +127,7 @@ export const WEB_PURCHASE_STRIPPED_FIELDS = ["uid"] as const;
  */
 export const WEB_CUSTOMERS_COLLECTION = "web_customers";
 
-/** The purchase throttle's uid counter; the IP counters are shared and hold no uid. */
+/** The purchase and handoff throttles' uid counters; the IP counters are shared and hold no uid. */
 export const WEB_PURCHASE_THROTTLE_COLLECTION = "web_purchase_throttle";
 
 /**

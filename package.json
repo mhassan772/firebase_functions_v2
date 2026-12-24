@@ -16,6 +16,7 @@
     "emulators:seed": "node scripts/emulator/seed.mjs",
     "emulators:accounts": "npm run build && bash scripts/emulator/start-accounts.sh",
     "emulators:accounts:seed": "node scripts/emulator/seed-accounts.mjs",
+    "emulators:accounts:link": "FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:9096 FUNCTIONS_EMULATOR_HOST=127.0.0.1:5004 node scripts/emulator/handoff-link.mjs",
     "backfill:podcast-audit": "node scripts/backfill/podcast-audit.mjs",
     "backfill:book-listeners": "TZ=UTC node scripts/backfill/book-listeners.mjs",
     "backfill:listen-stats": "TZ=UTC node scripts/backfill/listen-stats.mjs",

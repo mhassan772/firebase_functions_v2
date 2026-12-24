@@ -129,6 +129,7 @@ function contentOf(data: DocumentData) {
   return {
     plan: typeof data.plan === "string" ? data.plan : undefined,
     amount: cents(data.amount),
+    discount: cents(data.discount),
     credit: cents(data.credit),
     creditedPlan: typeof data.creditedPlan === "string" ? data.creditedPlan : undefined,
     tax: cents(data.tax),

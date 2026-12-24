@@ -39,6 +39,15 @@ export interface WebPurchaseStripeRefs {
   chargeId?: string;
 }
 
+/** The campaign discount a purchase took, as it was when the entry was made. */
+export interface LedgerOffer {
+  grantId: string;
+  campaignId: string;
+  percentOff: number;
+  /** Integer cents off the list price. */
+  amountOff: number;
+}
+
 export interface WebPurchaseEntry {
   purchaseId: string;
   /** Absent once the account was deleted. */
@@ -48,7 +57,7 @@ export interface WebPurchaseEntry {
   tierCharged: string;
   lookupKey: string;
   priceId: string;
-  /** Integer cents. */
+  /** Integer cents. The list price; `total` is `amount - discount - credit + tax`. */
   amount: number;
   tax: number;
   total: number;
@@ -72,6 +81,11 @@ export interface WebPurchaseEntry {
   switchedFrom?: WebPlan;
   /** Cents credited for the unused time of the plan switched from, a positive number. */
   credit?: number;
+  /** Cents a campaign's offer took off the first payment; 0 without one. On a purchase only, as the next two. */
+  discount?: number;
+  offer?: LedgerOffer | null;
+  /** The in-app campaign the purchase counts for, with or without a discount; null when none. */
+  campaignId?: string | null;
   /** Cents refunded when a refund did not cover the whole charge. */
   partialRefund?: number;
   stripe: WebPurchaseStripeRefs;
@@ -123,6 +137,9 @@ export function ledgerEntryToData(entry: WebPurchaseEntry): DocumentData {
   if (entry.kind) data.kind = entry.kind;
   if (entry.switchedFrom) data.switchedFrom = entry.switchedFrom;
   if (entry.credit !== undefined) data.credit = entry.credit;
+  if (entry.discount !== undefined) data.discount = entry.discount;
+  if (entry.offer !== undefined) data.offer = entry.offer;
+  if (entry.campaignId !== undefined) data.campaignId = entry.campaignId;
   return data;
 }
 
@@ -170,7 +187,17 @@ export function ledgerEntryFromData(purchaseId: string, data: DocumentData | und
   if (data.kind === "switch" || data.kind === "upgrade") entry.kind = data.kind;
   if (isWebPlan(data.switchedFrom)) entry.switchedFrom = data.switchedFrom;
   if (typeof data.credit === "number" && Number.isFinite(data.credit)) entry.credit = data.credit;
+  if (typeof data.discount === "number" && Number.isFinite(data.discount)) entry.discount = data.discount;
+  if (data.offer !== undefined) entry.offer = offerFromData(data.offer);
+  if (data.campaignId !== undefined) entry.campaignId = text(data.campaignId);
   return entry;
+}
+
+function offerFromData(value: unknown): LedgerOffer | null {
+  const offer = value as Partial<Record<keyof LedgerOffer, unknown>> | null;
+  if (typeof offer?.grantId !== "string" || typeof offer.campaignId !== "string") return null;
+  if (typeof offer.percentOff !== "number" || typeof offer.amountOff !== "number") return null;
+  return { grantId: offer.grantId, campaignId: offer.campaignId, percentOff: offer.percentOff, amountOff: offer.amountOff };
 }
 
 export const LEDGER_PAGE_SIZE = 200;

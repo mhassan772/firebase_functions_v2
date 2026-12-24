@@ -1,0 +1,54 @@
+{
+  "v": 1,
+  "campaigns": [
+    {
+      "id": "c_8f3k2m1q",
+      "v": 1,
+      "priority": 60,
+      "start": "2026-12-20T00:00:00Z",
+      "end": "2027-12-31T23:59:59Z",
+      "audience": {
+        "sub": "free",
+        "min_hours": 20,
+        "min_days": 14,
+        "platforms": ["android", "ios"],
+        "builds": ["store", "direct"],
+        "min_build": 640
+      },
+      "text": {
+        "ar": {
+          "title": "خصم ٤٠٪ على سنتك الأولى",
+          "body": "استمعت معنا إلى أكثر من ٢٠ ساعة. اشترك في بريميوم سنويًا بسعر ٢٩٫٩٩ دولار بدلًا من ٤٩٫٩٩ دولار. العرض لحسابك وحده ولمدة محدودة.",
+          "banner": "خصم ٤٠٪ على سنتك الأولى في بريميوم"
+        }
+      },
+      "looks": [
+        {"type": "popup", "max": 1, "wait_hours": 0},
+        {"type": "banner", "return_days": 0}
+      ],
+      "buttons": [
+        {"label": {"ar": "احصل على العرض"}, "action": {"type": "web_offer"}},
+        {"label": {"ar": "ليس الآن"}, "action": {"type": "close"}}
+      ],
+      "web_offer": {"places": ["direct", "us_app_store"], "otherwise": "no_button"}
+    },
+    {
+      "id": "c_donate_2027",
+      "v": 1,
+      "priority": 40,
+      "end": "2027-12-31T23:59:59Z",
+      "audience": {"sub": "any"},
+      "text": {
+        "ar": {
+          "title": "ساهم في تسجيل كتاب جديد",
+          "body": "تبرعك يساعدنا على تسجيل كتب جديدة وإتاحتها للجميع مجانًا."
+        }
+      },
+      "looks": [{"type": "sheet", "max": 2, "wait_hours": 72}],
+      "buttons": [
+        {"label": {"ar": "تبرّع الآن"}, "action": {"type": "open_route", "value": "DonationPage"}},
+        {"label": {"ar": "لاحقًا"}, "action": {"type": "close"}}
+      ]
+    }
+  ]
+}

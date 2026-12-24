@@ -23,6 +23,7 @@ import {
 } from "../services/webSubscriptions/customers";
 import {
   isWebPlan,
+  LedgerOffer,
   ledgerEntryFromData,
   ledgerEntryToData,
   listLedgerEntries,
@@ -43,14 +44,18 @@ import {
   knownCountryList,
   knownTier,
   lookupKeyFor,
+  offerCoupon,
   quoteTotal,
+  shownPercentOff,
   WebPrice,
+  WebTotal,
 } from "../services/webSubscriptions/pricing";
 import { idOf, shortId, stripeErrorCode, StripeGateway } from "../services/webSubscriptions/stripeGateway";
 import { syncWebEntitlement, WebSyncDeps } from "../services/webSubscriptions/sync";
-import { hasAppCheck, reasonOf, refusal, requireCaller } from "../utils/callableAuth";
+import { bestOffer, grantOpenNow, lapsedDiscounts, PlanOffer, readHeldGrants } from "../services/webOffers";
+import { hasAppCheck, reasonOf, refusal } from "../utils/callableAuth";
+import { requireVerifiedBuyer, resolveWebBuyer, WebBuyer } from "./webBuyer";
 import {
-  callerEmail,
   cardDeclined,
   categoryOfLastError,
   CONFIRMATION_TOKEN_PATTERN,
@@ -69,7 +74,6 @@ import {
   readWebLang,
   refusalWith,
   requiredString,
-  requireVerifiedEmail,
   tokenInvalid,
   toWebCallableError,
   WebCallableDeps,
@@ -81,12 +85,15 @@ import {
 export interface WebQuote {
   plan: WebPlan;
   tier: string;
-  /** Integer cents before tax. */
+  /** Integer cents before tax and before any discount: `total` is `amount - discount + tax`. */
   amount: number;
+  /** What the campaign offer that applies now takes off; 0 when none does. */
+  discount: number;
   tax: number;
   total: number;
   currency: string;
-  reason: "card_country" | "tax" | "both" | "price_changed";
+  /** `offer_ended`: the price shown had a discount that has since expired, been used or been withdrawn. */
+  reason: "card_country" | "tax" | "both" | "price_changed" | "offer_ended";
 }
 
 const DECLINE_CATEGORIES: readonly DeclineCategory[] = [
@@ -112,12 +119,46 @@ export function readBillingState(value: unknown): string | undefined {
 // getWebPlans
 // ---------------------------------------------------------------------------
 
+/** A discount as the page shows it. Amounts are integer cents before tax. */
+export interface WebPlanOffer {
+  grantId: string;
+  campaignId: string;
+  /** The campaign's percentage, or the smaller one the buyer really gets when the minimum charge cut the discount. */
+  percentOff: number;
+  amountOff: number;
+  discountedAmount: number;
+  /** Milliseconds. */
+  expiresAt: number;
+}
+
+function planOffer(offer: PlanOffer, amount: number): WebPlanOffer {
+  const { grantId, campaignId, percentOff, amountOff, expiresAt } = offer;
+  return {
+    grantId,
+    campaignId,
+    percentOff: shownPercentOff(amount, percentOff, amountOff),
+    amountOff,
+    discountedAmount: amount - amountOff,
+    expiresAt: expiresAt.getTime(),
+  };
+}
+
 export interface WebPlansResult {
   publishableKey: string;
   livemode: boolean;
   countryKnown: boolean;
   tier: string;
-  plans: Array<{ plan: WebPlan; amount: number; currency: string; interval: "month" | "year" | null }>;
+  plans: Array<{
+    plan: WebPlan;
+    /** The list price. */
+    amount: number;
+    currency: string;
+    interval: "month" | "year" | null;
+    /** The campaign discount this buyer has on the plan's first payment; left out when there is none. */
+    offer?: WebPlanOffer;
+  }>;
+  /** The server's clock in milliseconds, for the offers' countdown. */
+  serverNow: number;
   taxEnabled: boolean;
   current: { state: WebAccountState; plan?: string } | null;
   storeSubscription: StoreSubscriptionSummary | null;
@@ -133,7 +174,7 @@ export interface WebPlansResult {
 }
 
 /**
- * The plans and prices the signed-in account would be offered now, for `/subscribe`.
+ * The plans and prices the buyer would be offered now, for `/subscribe`.
  *
  * Prices are those of the account's known tier; the card's country can still raise them at
  * purchase, which `startWebPurchase` answers with a re-price. Reads Firestore and the cached
@@ -148,10 +189,11 @@ export async function handleGetWebPlans(
   const operationId = crypto.randomUUID();
   const state = { stage: "validate" };
   try {
-    const uid = requireCaller(context, { allowAnonymous: false, withReason: true });
-    const request = readRequestObject(data, ["lang"]);
+    const buyer = await resolveWebBuyer(data, context, deps);
+    const { uid } = buyer;
+    const request = readRequestObject(data, ["lang", "pass"]);
     readWebLang(request.lang);
-    requireVerifiedEmail(context);
+    requireVerifiedBuyer(buyer, context);
     state.stage = "gate";
     const gate = await openWebGate(uid, deps, { sales: true });
     const publishableKey = deps.publishableKey;
@@ -167,10 +209,17 @@ export async function handleGetWebPlans(
     const known = knownTier(gate.config, knownCountries);
     const tierPrices = gate.config.tiers[known.tier]?.prices ?? {};
     const keys = WEB_PLANS.map((plan) => tierPrices[plan]).filter((key): key is string => Boolean(key));
-    const prices = await gate.prices.get(keys);
+    const [prices, grants] = await Promise.all([gate.prices.get(keys), readHeldGrants(deps.firestore, uid, buyer.pass?.grantId)]);
     const plans = WEB_PLANS.filter((plan) => tierPrices[plan]).map((plan) => {
       const price = prices.get(tierPrices[plan]!)!;
-      return { plan, amount: price.amount, currency: price.currency, interval: price.interval };
+      const offer = bestOffer(grants, plan, price.amount, now);
+      return {
+        plan,
+        amount: price.amount,
+        currency: price.currency,
+        interval: price.interval,
+        ...(offer ? { offer: planOffer(offer, price.amount) } : {}),
+      };
     });
 
     state.stage = "slots";
@@ -186,6 +235,8 @@ export async function handleGetWebPlans(
       livemode: gate.gateway.livemode,
       blockers,
       premium: premium.map((source) => source.source),
+      ...passForLog(buyer),
+      offers: plans.filter((row) => row.offer).map((row) => `${row.plan}:${row.offer!.grantId}`),
       ...(blockedCountry ? { blockedCountry } : {}),
       appCheck: hasAppCheck(context),
     });
@@ -195,6 +246,7 @@ export async function handleGetWebPlans(
       countryKnown: known.countryKnown,
       tier: known.tier,
       plans,
+      serverNow: now.getTime(),
       taxEnabled: gate.config.taxEnabled,
       current: view.state === "none" ? null : { state: view.state, ...(view.plan ? { plan: view.plan } : {}) },
       storeSubscription,
@@ -221,6 +273,8 @@ interface StartRequest {
   plan: WebPlan;
   confirmationToken: string;
   acceptedTotal: number;
+  /** The plan's list price as the page showed it, which is what a renewal charges before tax. */
+  acceptedListAmount?: number;
   billingState?: string;
   lang: "ar" | "en";
   /** The buyer confirmed buying over premium from a store or a manual grant. */
@@ -228,7 +282,7 @@ interface StartRequest {
 }
 
 function readStartRequest(data: unknown): StartRequest {
-  const request = readRequestObject(data, ["plan", "confirmationToken", "acceptedTotal", "billingState", "lang", "acknowledgeExisting"]);
+  const request = readRequestObject(data, ["plan", "confirmationToken", "acceptedTotal", "acceptedListAmount", "billingState", "lang", "acknowledgeExisting", "pass"]);
   if (!isWebPlan(request.plan)) throw invalidRequest();
   const acceptedTotal = optionalCents(request.acceptedTotal);
   if (acceptedTotal === undefined) throw invalidRequest();
@@ -239,6 +293,7 @@ function readStartRequest(data: unknown): StartRequest {
     plan: request.plan,
     confirmationToken: requiredString(request.confirmationToken, CONFIRMATION_TOKEN_PATTERN),
     acceptedTotal,
+    acceptedListAmount: optionalCents(request.acceptedListAmount),
     billingState: readBillingState(request.billingState),
     lang: readWebLang(request.lang),
     acknowledgeExisting: request.acknowledgeExisting === true,
@@ -260,7 +315,9 @@ interface PurchaseContext {
  *
  * The server decides the tier, the price and the total; the page's `acceptedTotal` is only
  * compared with them, and a difference answers `reprice` with nothing created at Stripe and no
- * ledger entry. The purchase id is derived from the uid and the token, and every Stripe create
+ * ledger entry. So does a list price other than the page's `acceptedListAmount`, or a discount
+ * without one: a discounted total can equal another tier's, and the renewal would then charge a
+ * price the buyer never saw. The purchase id is derived from the uid and the token, and every Stripe create
  * carries an idempotency key built from it, so a retried call lands on the same entry and
  * returns its outcome instead of charging again.
  */
@@ -273,9 +330,10 @@ export async function handleStartWebPurchase(
   const operationId = crypto.randomUUID();
   const state = { stage: "validate" };
   try {
-    const uid = requireCaller(context, { allowAnonymous: false, withReason: true });
+    const buyer = await resolveWebBuyer(data, context, deps);
+    const { uid } = buyer;
     const request = readStartRequest(data);
-    requireVerifiedEmail(context);
+    requireVerifiedBuyer(buyer, context);
     state.stage = "gate";
     const gate = await openWebGate(uid, deps, { sales: true });
     const { gateway, config } = gate;
@@ -294,6 +352,7 @@ export async function handleStartWebPurchase(
       acknowledgeExisting: request.acknowledgeExisting,
       token: shortId(request.confirmationToken),
       livemode: gateway.livemode,
+      ...passForLog(buyer),
       appCheck: hasAppCheck(context),
     });
 
@@ -339,19 +398,28 @@ export async function handleStartWebPurchase(
     const lookupKey = lookupKeyFor(config, tierCharged, request.plan);
     const billing = billingAddressFromToken(token, { taxEnabled: config.taxEnabled, billingState: request.billingState });
     const price = (await gate.prices.get([lookupKey])).get(lookupKey)!;
-    const total = await quoteTotal(gateway, price, { taxEnabled: config.taxEnabled, address: billing.address });
-    if (request.acceptedTotal !== total.total) {
+    const pricing: OfferPricing = { buyer, price, address: billing.address, tierShown: known.tier };
+    const { offer, total, offerEnded } = await priceWithOffer(ctx, pricing, request.acceptedTotal);
+    const quoteOf = (priced: { offer?: PlanOffer; total: WebTotal }, reason: WebQuote["reason"]): WebQuote => ({
+      plan: request.plan,
+      tier: tierCharged,
+      amount: priced.total.amount,
+      discount: priced.offer?.amountOff ?? 0,
+      tax: priced.total.tax,
+      total: priced.total.total,
+      currency: priced.total.currency,
+      reason,
+    });
+    const { acceptedListAmount } = request;
+    const listConfirmed = acceptedListAmount === undefined ? !offer : acceptedListAmount === price.amount;
+    if (request.acceptedTotal !== total.total || !listConfirmed) {
       const cardChanged = tierCharged !== known.tier;
-      const taxed = total.tax > 0;
-      const quote: WebQuote = {
-        plan: request.plan,
-        tier: tierCharged,
-        amount: total.amount,
-        tax: total.tax,
-        total: total.total,
-        currency: total.currency,
-        reason: cardChanged && taxed ? "both" : cardChanged ? "card_country" : taxed ? "tax" : "price_changed",
-      };
+      // Tax is the reason only when the price itself is the one the page showed.
+      const taxed = total.tax > 0 && (cardChanged || acceptedListAmount === undefined || listConfirmed);
+      const quote = quoteOf(
+        { offer, total },
+        offerEnded ? "offer_ended" : cardChanged && taxed ? "both" : cardChanged ? "card_country" : taxed ? "tax" : "price_changed"
+      );
       logWebInfo(`${event}_reprice`, operationId, {
         uid,
         purchaseId,
@@ -380,6 +448,11 @@ export async function handleStartWebPurchase(
       amount: total.amount,
       tax: total.tax,
       total: total.total,
+      discount: offer?.amountOff ?? 0,
+      offer: offer
+        ? { grantId: offer.grantId, campaignId: offer.campaignId, percentOff: offer.percentOff, amountOff: offer.amountOff }
+        : null,
+      campaignId: buyer.pass?.campaignId ?? offer?.campaignId ?? null,
       currency: total.currency,
       knownCountry: known.knownCountry,
       cardCountry: card.country,
@@ -400,14 +473,22 @@ export async function handleStartWebPurchase(
       logWebInfo(`${event}_busy`, operationId, { uid, purchaseId, activePurchase: locked.activePurchaseId, reason: locked.reason });
       throw refusal("failed-precondition", "Another purchase is in progress.", "purchase_in_progress");
     }
+    // The discount can end in the moment since it was read above; the lock saw it and wrote nothing.
+    const offerEndedReply = async (): Promise<StartWebPurchaseResult> => {
+      const quote = quoteOf(await priceWithOffer(ctx, pricing, request.acceptedTotal), "offer_ended");
+      logWebInfo(`${event}_reprice`, operationId, { uid, purchaseId, plan: request.plan, tierCharged, total: quote.total, reason: quote.reason });
+      return { status: "reprice", quote };
+    };
+    if (locked.kind === "offer_ended") return await offerEndedReply();
 
     // Nothing exists at Stripe for this purchase until it is created below, so any failure
     // before then settles the entry at once and releases the lock, rather than leaving it
     // pending (and blocking the account) for ten minutes.
+    let couponId: string | undefined;
     try {
       // After the lock, so a refused second tab never changes the address the first is taxed at.
       state.stage = "customer";
-      await updateCustomerForPurchase(gateway, customerId, billing.address, callerEmail(context), request.lang, config.taxEnabled);
+      await updateCustomerForPurchase(gateway, customerId, billing.address, buyer.email, request.lang, config.taxEnabled);
 
       state.stage = "older";
       // The previous lock holder was paid (it may have finished between this call's guards and
@@ -417,6 +498,15 @@ export async function handleStartWebPurchase(
       if (locked.previousPaid || olderPaid) {
         await syncWebEntitlement(uid, ctx.syncDeps, { operationId, trigger: "purchase_guard" });
         await assertPurchaseAllowed(ctx, request.plan, request.acknowledgeExisting);
+        // That older purchase may be the one that used the discount up.
+        if (entry.offer && !(await offerStillOpen(ctx, entry.offer))) {
+          await settleUnstarted(ctx, purchaseId, "abandoned", "offer_ended");
+          return await offerEndedReply();
+        }
+      }
+      if (entry.discount) {
+        state.stage = "coupon";
+        couponId = await offerCoupon(gateway, entry.discount);
       }
     } catch (error) {
       const failure = error instanceof functions.https.HttpsError ? `refused_${reasonOf(error) ?? error.code}` : `before_create_${state.stage}`;
@@ -425,9 +515,14 @@ export async function handleStartWebPurchase(
     }
 
     state.stage = "create";
-    const created = request.plan === "web_lifetime"
-      ? await createLifetimeInvoice(ctx, entry, price)
-      : await createIncompleteSubscription(ctx, entry, price);
+    let created: CreatedPayment;
+    try {
+      created = request.plan === "web_lifetime"
+        ? await createLifetimeInvoice(ctx, entry, price, { couponId })
+        : await createIncompleteSubscription(ctx, entry, price, couponId);
+    } catch (error) {
+      throw await createFailure(ctx, purchaseId, error);
+    }
     await ledgerRef.update({
       ...(created.subscriptionId ? { "stripe.subscriptionId": created.subscriptionId } : {}),
       "stripe.invoiceId": created.invoiceId,
@@ -446,7 +541,8 @@ export async function handleStartWebPurchase(
           plan: request.plan,
           tier: tierCharged,
           amount: total.amount,
-          tax: Math.max(0, created.invoiceTotal - total.amount),
+          discount: entry.discount ?? 0,
+          tax: Math.max(0, created.invoiceTotal - total.amount + (entry.discount ?? 0)),
           total: created.invoiceTotal,
           currency: total.currency,
           reason: "price_changed",
@@ -493,12 +589,66 @@ export async function handleStartWebPurchase(
   }
 }
 
+/** Which campaign a checkout pass came from; nothing for a signed-in buyer. */
+function passForLog(buyer: WebBuyer): { passCampaign?: string } {
+  return buyer.pass ? { passCampaign: buyer.pass.campaignId } : {};
+}
+
+interface OfferPricing {
+  buyer: WebBuyer;
+  price: WebPrice;
+  address: Stripe.AddressParam;
+  tierShown: string;
+}
+
+/**
+ * The offer that applies now and the total with it.
+ *
+ * `offerEnded` says why `accepted` differs from that total: it is what the page would have shown
+ * with a discount that is no longer open, at the tier shown to the account or the one charged.
+ * Only an exact match counts, so a buyer who once let another offer lapse is still told the true
+ * reason, such as the card's country.
+ */
+async function priceWithOffer(
+  ctx: PurchaseContext,
+  pricing: OfferPricing,
+  accepted: number
+): Promise<{ offer?: PlanOffer; total: WebTotal; offerEnded: boolean }> {
+  const { gateway, config, prices } = ctx.gate;
+  const { buyer, price, address, tierShown } = pricing;
+  const now = ctx.deps.now();
+  const grants = await readHeldGrants(ctx.deps.firestore, buyer.uid, buyer.pass?.grantId);
+  const offer = bestOffer(grants, price.plan, price.amount, now);
+  const quote = (discount: number) => quoteTotal(gateway, price, { taxEnabled: config.taxEnabled, address, discount });
+  const total = await quote(offer?.amountOff ?? 0);
+  if (accepted === total.total) return { offer, total, offerEnded: false };
+
+  const lapsed = lapsedDiscounts(grants, price.plan, price.amount, now);
+  let offerEnded = lapsed.some((discount) => price.amount - discount === accepted);
+  const shownKey = config.tiers[tierShown]?.prices[price.plan];
+  if (!offerEnded && shownKey && shownKey !== price.lookupKey) {
+    const shown = (await prices.get([shownKey])).get(shownKey)!.amount;
+    offerEnded = lapsedDiscounts(grants, price.plan, shown, now).some((discount) => shown - discount === accepted);
+  }
+  if (!offerEnded && config.taxEnabled) {
+    for (const discount of lapsed) offerEnded ||= (await quote(discount)).total === accepted;
+  }
+  return { offer, total, offerEnded };
+}
+
+function offerStillOpen(ctx: PurchaseContext, offer: LedgerOffer): Promise<boolean> {
+  const { firestore, now } = ctx.deps;
+  return firestore.runTransaction((transaction) => grantOpenNow(transaction, firestore, offer, now()), { readOnly: true });
+}
+
 /** A purchase holds the account's lock this long at most; a pending entry this old is stale. */
 export const PURCHASE_LOCK_MS = 10 * 60 * 1000;
 
 type LockOutcome =
   | { kind: "created"; previousPaid: boolean }
   | { kind: "existing"; entry: WebPurchaseEntry }
+  /** The discount on the entry is no longer open; nothing was written. */
+  | { kind: "offer_ended" }
   | { kind: "busy"; activePurchaseId: string; reason: "pending" | "paid_not_shown" };
 
 /**
@@ -514,6 +664,9 @@ type LockOutcome =
  * A new purchase is also refused while the holder was paid moments ago and the web slot does not
  * show it yet (`paidButNotShown`): a page that reloaded before the records caught up, or another
  * tab, would otherwise sell the same Premium a second time.
+ *
+ * An entry carrying a discount freezes it here, so its grant is read again in the same
+ * transaction: one that has just expired, been used or been withdrawn writes nothing.
  */
 export async function createLockedEntry(ctx: Pick<PurchaseContext, "uid" | "deps">, entry: WebPurchaseEntry): Promise<LockOutcome> {
   const { firestore } = ctx.deps;
@@ -543,6 +696,7 @@ export async function createLockedEntry(ctx: Pick<PurchaseContext, "uid" | "deps
       }
       previousPaid = holder?.status === "paid";
     }
+    if (entry.offer && !(await grantOpenNow(transaction, firestore, entry.offer, new Date(nowMs)))) return { kind: "offer_ended" };
     transaction.create(ownRef, ledgerEntryToData(entry));
     transaction.update(mappingRef, {
       activePurchase: { purchaseId: entry.purchaseId, startedAt: Timestamp.fromMillis(nowMs) },
@@ -691,7 +845,14 @@ interface CreatedPayment {
 }
 
 function metadataFor(entry: WebPurchaseEntry): Record<string, string> {
-  return { uid: entry.uid!, purchaseId: entry.purchaseId, plan: entry.plan, tier: entry.tierCharged };
+  return {
+    uid: entry.uid!,
+    purchaseId: entry.purchaseId,
+    plan: entry.plan,
+    tier: entry.tierCharged,
+    ...(entry.campaignId ? { campaignId: entry.campaignId } : {}),
+    ...(entry.offer ? { grantId: entry.offer.grantId } : {}),
+  };
 }
 
 function paymentIntentOf(invoice: Stripe.Invoice | string | null): string {
@@ -703,11 +864,17 @@ function paymentIntentOf(invoice: Stripe.Invoice | string | null): string {
 }
 
 /** Recipe B4: an incomplete subscription whose first invoice the token then pays. Cards only. */
-async function createIncompleteSubscription(ctx: PurchaseContext, entry: WebPurchaseEntry, price: WebPrice): Promise<CreatedPayment> {
+async function createIncompleteSubscription(
+  ctx: PurchaseContext,
+  entry: WebPurchaseEntry,
+  price: WebPrice,
+  couponId?: string
+): Promise<CreatedPayment> {
   const subscription = await ctx.gate.gateway.createSubscription(
     {
       customer: entry.stripe.customerId,
       items: [{ price: price.priceId }],
+      ...(couponId ? { discounts: [{ coupon: couponId }] } : {}),
       payment_behavior: "default_incomplete",
       payment_settings: { save_default_payment_method: "on_subscription", payment_method_types: ["card"] },
       automatic_tax: { enabled: ctx.gate.config.taxEnabled },
@@ -730,14 +897,16 @@ async function createIncompleteSubscription(ctx: PurchaseContext, entry: WebPurc
  *
  * An upgrade from a subscription adds `credit`, a second, negative item for the subscription's
  * unused time (accepted next to the price's item in the sandbox), described in the buyer's
- * language. Its idempotency key comes from the purchase like the others.
+ * language. Its idempotency key comes from the purchase like the others. `couponId` is a campaign
+ * offer's, given only by a purchase on `/subscribe`; an upgrade is never discounted.
  */
 export async function createLifetimeInvoice(
   ctx: Pick<PurchaseContext, "gate">,
   entry: WebPurchaseEntry,
   price: WebPrice,
-  credit?: { amount: number; description: string }
+  options: { credit?: { amount: number; description: string }; couponId?: string } = {}
 ): Promise<CreatedPayment> {
+  const { credit, couponId } = options;
   const { gateway, config } = ctx.gate;
   const draft = await gateway.createInvoice(
     {
@@ -747,30 +916,45 @@ export async function createLifetimeInvoice(
       currency: price.currency,
       automatic_tax: { enabled: config.taxEnabled },
       // Never a customer coupon: the quote is previewed without the customer, so it has none.
-      discounts: "",
+      discounts: couponId ? [{ coupon: couponId }] : "",
       payment_settings: { payment_method_types: ["card"] },
       metadata: metadataFor(entry),
     },
     `inv_${entry.purchaseId}`
   );
-  await gateway.createInvoiceItem(
-    { customer: entry.stripe.customerId, invoice: draft.id!, pricing: { price: price.priceId } },
-    `item_${entry.purchaseId}`
-  );
-  if (credit && credit.amount > 0) {
+  let open: Stripe.Invoice;
+  try {
     await gateway.createInvoiceItem(
-      {
-        customer: entry.stripe.customerId,
-        invoice: draft.id!,
-        amount: -credit.amount,
-        currency: price.currency,
-        description: credit.description,
-      },
-      `credit_${entry.purchaseId}`
+      { customer: entry.stripe.customerId, invoice: draft.id!, pricing: { price: price.priceId } },
+      `item_${entry.purchaseId}`
     );
+    if (credit && credit.amount > 0) {
+      await gateway.createInvoiceItem(
+        {
+          customer: entry.stripe.customerId,
+          invoice: draft.id!,
+          amount: -credit.amount,
+          currency: price.currency,
+          description: credit.description,
+        },
+        `credit_${entry.purchaseId}`
+      );
+    }
+    open = await gateway.finalizeInvoice(draft.id!, { auto_advance: false, expand: ["confirmation_secret", "payments"] });
+  } catch (error) {
+    if (isInvalidRequestError(error)) await discardDraft(gateway, draft.id!, entry);
+    throw error;
   }
-  const open = await gateway.finalizeInvoice(draft.id!, { auto_advance: false, expand: ["confirmation_secret", "payments"] });
   return { invoiceId: open.id!, paymentIntentId: paymentIntentOf(open), invoiceTotal: open.total, invoice: open };
+}
+
+/** Deletes a draft nothing will finish. Left behind it could never charge, so a failure is only logged. */
+async function discardDraft(gateway: StripeGateway, invoiceId: string, entry: WebPurchaseEntry): Promise<void> {
+  try {
+    await gateway.deleteInvoice(invoiceId);
+  } catch (error) {
+    functions.logger.warn("web_purchase_draft_not_deleted", { purchaseId: entry.purchaseId, invoiceId, stripeCode: stripeErrorCode(error) ?? null });
+  }
 }
 
 /**
@@ -787,6 +971,26 @@ async function failUnpaid(
   if (await stopPendingStripeSide(ctx.syncDeps, entry)) return "paid";
   await settleUnstarted(ctx, entry.purchaseId, status, failure);
   return "stopped";
+}
+
+/**
+ * What to throw when creating a purchase's Stripe objects failed.
+ *
+ * A request Stripe refused as invalid (a coupon deleted since it was read, say) made nothing that
+ * can be paid, so the entry is abandoned and the account's lock released at once. Any other error
+ * may hide a subscription that was made: it is returned as it is, and the entry stays pending for
+ * the sweep.
+ */
+export async function createFailure(
+  ctx: Pick<PurchaseContext, "uid" | "operationId" | "deps">,
+  purchaseId: string,
+  error: unknown
+): Promise<unknown> {
+  if (!isInvalidRequestError(error)) return error;
+  const code = stripeErrorCode(error) ?? "invalid_request";
+  functions.logger.error("web_purchase_create_refused", { operationId: ctx.operationId, uid: ctx.uid, purchaseId, stripeCode: code });
+  await settleUnstarted(ctx, purchaseId, "abandoned", `create_${code}`);
+  return refusal("failed-precondition", "The purchase could not be started and nothing was charged. Try again.", "purchase_not_started");
 }
 
 /** Marks a still-pending entry failed or abandoned. */
@@ -972,8 +1176,8 @@ export async function handleFinishWebPurchase(
   const operationId = crypto.randomUUID();
   const state = { stage: "validate" };
   try {
-    const uid = requireCaller(context, { allowAnonymous: false, withReason: true });
-    const request = readRequestObject(data, ["purchaseId"]);
+    const { uid } = await resolveWebBuyer(data, context, deps);
+    const request = readRequestObject(data, ["purchaseId", "pass"]);
     const purchaseId = requiredString(request.purchaseId, PURCHASE_ID_PATTERN);
     state.stage = "gate";
     const gate = await openWebGate(uid, deps, { sales: false });

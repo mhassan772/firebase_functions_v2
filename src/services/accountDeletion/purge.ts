@@ -26,6 +26,7 @@ import {
   PAYMENT_REQUEST_UID_FIELD,
   STORAGE_UID_PREFIX_FOLDERS,
   SUBSCRIPTION_UID_FIELD_COLLECTIONS,
+  UID_ARRAY_COLLECTIONS,
   UID_KEYED_COLLECTIONS,
   URL_GRANTS_COLLECTION,
   URL_GRANTS_DEVICES_COLLECTION,
@@ -36,6 +37,7 @@ import {
   WEB_PURCHASES_COLLECTION,
 } from "./inventory";
 import { throttleUidDocId } from "../webSubscriptions/purchaseThrottle";
+import { handoffUidDocId } from "../webOffers/handoff";
 import { openTombstone, recordTombstoneRun, TombstoneState } from "./tombstone";
 
 /** A Firebase Auth uid as this project issues them. Storage deletion by prefix depends on it. */
@@ -209,7 +211,11 @@ export async function purgeAccount(uid: string, deps: PurgeDeps, options: PurgeO
     const webCustomer = db.collection(WEB_CUSTOMERS_COLLECTION).doc(uid);
     if (webDone) {
       try {
-        count += await deleteDocuments(db, [webCustomer, db.collection(WEB_PURCHASE_THROTTLE_COLLECTION).doc(throttleUidDocId(uid))]);
+        count += await deleteDocuments(db, [
+          webCustomer,
+          db.collection(WEB_PURCHASE_THROTTLE_COLLECTION).doc(throttleUidDocId(uid)),
+          db.collection(WEB_PURCHASE_THROTTLE_COLLECTION).doc(handoffUidDocId(uid)),
+        ]);
       } catch (error) {
         fail(WEB_CUSTOMERS_COLLECTION, error);
       }
@@ -231,6 +237,13 @@ export async function purgeAccount(uid: string, deps: PurgeDeps, options: PurgeO
     for (const { collection, field } of FIELD_KEYED_COLLECTIONS) {
       try {
         count += await deleteWhere(db, collection, field, uid);
+      } catch (error) {
+        fail(collection, error);
+      }
+    }
+    for (const { collection, field } of UID_ARRAY_COLLECTIONS) {
+      try {
+        count += await removeFromArrays(db, collection, field, uid);
       } catch (error) {
         fail(collection, error);
       }
@@ -368,6 +381,13 @@ async function deleteWhere(db: Firestore, collection: string, field: string, uid
     docs.forEach((doc) => batch.delete(doc.ref));
     await batch.commit();
   });
+}
+
+/** Takes the uid out of `field` on every document that lists it; the documents stay. */
+async function removeFromArrays(db: Firestore, collection: string, field: string, uid: string): Promise<number> {
+  const { docs } = await db.collection(collection).where(field, "array-contains", uid).get();
+  await Promise.all(docs.map((doc) => doc.ref.update({ [field]: FieldValue.arrayRemove(uid) })));
+  return docs.length;
 }
 
 /** Strips the payer's identity from each payment record of `uid` and stamps when. */
