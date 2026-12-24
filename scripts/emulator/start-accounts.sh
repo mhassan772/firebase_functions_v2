@@ -36,12 +36,23 @@ JSON
 export GOOGLE_APPLICATION_CREDENTIALS="$CREDENTIALS_FREE_HOME/no-credentials.json"
 export XDG_CONFIG_HOME="$CREDENTIALS_FREE_HOME"
 
+# Links from startWebHandoff open the local page rather than the live site.
+export ACCOUNTS_SITE_ORIGIN="${ACCOUNTS_SITE_ORIGIN:-http://localhost:5173}"
+
 bash scripts/emulator/with-java.sh firebase emulators:start \
   --config firebase.accounts-test.json \
   --only auth,firestore,functions,storage \
   --project "$PROJECT_ID" &
 EMULATORS_PID=$!
 trap 'kill "$EMULATORS_PID" 2>/dev/null; wait "$EMULATORS_PID" 2>/dev/null; rm -rf "$CREDENTIALS_FREE_HOME"' INT TERM EXIT
+
+# The functions emulator answers on its port before it has loaded the code, and calls every
+# function unknown until then.
+functions_loaded() {
+  local reply
+  reply="$(curl -s "http://127.0.0.1:5004/$PROJECT_ID/europe-west2/exchangeWebHandoff" 2>/dev/null)" \
+    && [ -n "$reply" ] && [[ "$reply" != *"does not exist"* ]]
+}
 
 echo "Waiting for the emulators..."
 ready=""
@@ -50,7 +61,7 @@ for _ in $(seq 1 180); do
     && curl -sf "http://127.0.0.1:8089/" >/dev/null 2>&1 \
     && curl -sf "http://127.0.0.1:9096/" >/dev/null 2>&1 \
     && curl -s -o /dev/null "http://127.0.0.1:9196/" 2>&1 \
-    && curl -s -o /dev/null "http://127.0.0.1:5004/" 2>&1; then
+    && functions_loaded; then
     ready="yes"
     break
   fi
@@ -70,4 +81,5 @@ node scripts/emulator/seed-accounts.mjs
 echo
 echo "Accounts test stack ready (project $PROJECT_ID)."
 echo "Run the page against it: npm --prefix accounts-page run dev, then open http://localhost:5173/delete, /subscribe or /manage"
+echo "A campaign's checkout link, as the app opens it: npm run emulators:accounts:link"
 wait "$EMULATORS_PID"

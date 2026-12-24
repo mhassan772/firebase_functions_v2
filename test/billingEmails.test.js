@@ -67,6 +67,8 @@ describe("decideSlotEmails", () => {
     assert.deepEqual(emails[0].fields, {
       plan: "web_yearly", amount: 4999, tax: 650, total: 5649, currency: "usd", renewsAt: at(300).toDate(),
     });
+    const discounted = decideSlotEmails(notice({ next: slot("active"), becamePaid: [entry("p3", "web_yearly", "en", { discount: 2000, total: 2999 })] }));
+    assert.equal(discounted[0].fields.discount, 2000);
     const lifetime = decideSlotEmails(notice({ next: slot("active", { subscriptionId: undefined }, { productId: "web_lifetime" }), becamePaid: [entry("p2", "web_lifetime", "ar")] }));
     assert.equal(lifetime[0].lang, "ar");
     assert.equal(lifetime[0].fields.renewsAt, undefined);
@@ -196,6 +198,19 @@ describe("templates", () => {
     assert.match(en("purchase_confirmed"), /renews automatically until you cancel[\s\S]*version 90\.7[\s\S]*not refundable[\s\S]*cancel the renewal/);
     assert.match(en("purchase_confirmed", { plan: "web_lifetime", tax: 0, total: 4999 }), /This is one payment, with no renewals\.\n/);
     assert.doesNotMatch(en("purchase_confirmed", { tax: 0, total: 4999 }), /Tax:/, "no tax line when there is none");
+    const offer = { discount: 2000, tax: 0, total: 2999 };
+    assert.match(en("purchase_confirmed", offer), /Price: \$49\.99\nDiscount: \$20\.00\nTotal: \$29\.99/);
+    assert.match(ar("purchase_confirmed", offer), /السعر:[^\n]*\nالخصم:[^\n]*\n/);
+    assert.match(en("purchase_confirmed", offer), /Next renewal: December 14, 2026\nRenewal amount: \$49\.99\n/);
+    assert.match(ar("purchase_confirmed", offer), /التجديد القادم:[^\n]*\nمبلغ التجديد: ٤٩٫٩٩ دولار\n/);
+    assert.match(en("purchase_confirmed", { ...offer, tax: 390 }), /Renewal amount before tax: \$49\.99\n/);
+    assert.match(ar("purchase_confirmed", { ...offer, tax: 390 }), /مبلغ التجديد قبل الضريبة: ٤٩٫٩٩ دولار\n/);
+    assert.doesNotMatch(en("purchase_confirmed", { ...offer, plan: "web_lifetime" }), /Renewal amount/);
+    for (const discount of [undefined, 0]) {
+      assert.doesNotMatch(en("purchase_confirmed", { discount }), /Renewal amount/);
+      assert.doesNotMatch(en("purchase_confirmed", { discount }), /Discount/);
+      assert.doesNotMatch(ar("purchase_confirmed", { discount }), /الخصم/);
+    }
     assert.match(ar("purchase_confirmed", { plan: "web_lifetime" }), /الخطة: مدى الحياة[\s\S]*هذه دفعة واحدة، دون تجديد\.\n/);
     assert.match(ar("purchase_confirmed"), /١٤ ديسمبر ٢٠٢٦/, "Arabic month name");
     assert.match(en("renewed"), /Amount paid: \$49\.99[\s\S]*Next renewal: December 14, 2026/);

@@ -384,6 +384,8 @@ export async function quoteTotal(
     address?: Stripe.AddressParam;
     /** Lifetime only: the existing customer, taxed at its saved address. */
     customer?: string;
+    /** Cents an offer takes off, applied before tax with the coupon the purchase then uses (`offerCoupon`). */
+    discount?: number;
     /** Lifetime only: the unused time of a subscription, a second, negative item on the invoice. */
     credit?: { amount: number; description: string };
     /** With `customer`: a province the buyer chose, applied as `customerTaxAddress` says. */
@@ -393,8 +395,9 @@ export async function quoteTotal(
   }
 ): Promise<WebTotal> {
   const credit = options.credit?.amount ?? 0;
+  const discount = options.discount ?? 0;
   if (!options.taxEnabled) {
-    return { amount: price.amount, tax: 0, total: price.amount - credit, currency: price.currency };
+    return { amount: price.amount, tax: 0, total: price.amount - discount - credit, currency: price.currency };
   }
   const taxAddress = options.customer
     ? await customerTaxAddress(gateway, options.customer, { billingState: options.billingState, fallback: options.fallbackAddress })
@@ -404,6 +407,7 @@ export async function quoteTotal(
     automatic_tax: { enabled: true },
     currency: price.currency,
     customer_details: { address, ...(taxAddress?.taxExempt ? { tax_exempt: taxAddress.taxExempt } : {}) },
+    ...(discount > 0 ? { discounts: [{ coupon: await offerCoupon(gateway, discount) }] } : {}),
   };
   const creditItems = options.credit
     ? [{ amount: -options.credit.amount, currency: price.currency, description: options.credit.description }]
@@ -488,6 +492,8 @@ export interface InvoiceAmounts {
   amount: number;
   /** The credited lines (unused days of the plan switched from) as a positive number. */
   credit: number;
+  /** What coupons took off, as a positive number: `total` is `amount - credit - discount + tax`. */
+  discount: number;
   tax: number;
   total: number;
   currency: string;
@@ -499,7 +505,9 @@ export interface InvoiceAmounts {
  * Read from the lines Stripe computed, never worked out here, so a quote shows exactly what the
  * same change then charges. A credit is a line with a negative amount.
  */
-export function invoiceAmounts(invoice: Pick<Stripe.Invoice, "lines" | "total_taxes" | "total" | "currency">): InvoiceAmounts {
+export function invoiceAmounts(
+  invoice: Pick<Stripe.Invoice, "lines" | "total_taxes" | "total" | "currency"> & Partial<Pick<Stripe.Invoice, "total_discount_amounts">>
+): InvoiceAmounts {
   let amount = 0;
   let credit = 0;
   for (const line of invoice.lines?.data ?? []) {
@@ -507,19 +515,66 @@ export function invoiceAmounts(invoice: Pick<Stripe.Invoice, "lines" | "total_ta
     else amount += line.amount;
   }
   const tax = (invoice.total_taxes ?? []).reduce((sum, row) => sum + (row.amount ?? 0), 0);
-  return { amount, credit, tax, total: invoice.total, currency: invoice.currency ?? "usd" };
+  // A line's `amount` is before coupons; Stripe lists what they took off beside it.
+  const discount = (invoice.total_discount_amounts ?? []).reduce((sum, row) => sum + row.amount, 0);
+  return { amount, credit, discount, tax, total: invoice.total, currency: invoice.currency ?? "usd" };
 }
 
 /** Stripe's smallest charge in US dollars; a credit never brings a total below it. */
 export const MINIMUM_CHARGE_CENTS = 50;
 
 /**
+ * The cents an offer of `percentOff` percent takes off a price: rounded half up, and never more
+ * than leaves Stripe's minimum charge. 0 is no discount.
+ */
+export function offerDiscount(amount: number, percentOff: number): number {
+  return Math.max(0, Math.min(percentOf(amount, percentOff), amount - MINIMUM_CHARGE_CENTS));
+}
+
+/** The percentage to show for a discount: the offer's own, or the real one, rounded down, when the minimum charge cut it. */
+export function shownPercentOff(amount: number, percentOff: number, amountOff: number): number {
+  return amountOff < percentOf(amount, percentOff) ? Math.floor((amountOff * 100) / amount) : percentOff;
+}
+
+/** Rounded half up, in integers so no float decides a cent. */
+function percentOf(amount: number, percent: number): number {
+  return Math.floor((amount * percent + 50) / 100);
+}
+
+/**
+ * The Stripe coupon that takes `amountOff` cents off one invoice, made on first use.
+ *
+ * An amount, not a percentage, so Stripe never rounds and its invoice is our quote to the cent.
+ * `once` ends with the first invoice, so renewals charge the full price. Shared by every offer of
+ * the same amount. Two first uses at once both succeed: the loser reads the winner's.
+ */
+export async function offerCoupon(gateway: StripeGateway, amountOff: number): Promise<string> {
+  const id = `mq_once_${amountOff}`;
+  let coupon: Stripe.Coupon;
+  try {
+    coupon = await gateway.retrieveCoupon(id);
+  } catch (error) {
+    if (!isResourceMissing(error)) throw error;
+    try {
+      coupon = await gateway.createCoupon({ id, amount_off: amountOff, currency: "usd", duration: "once" });
+    } catch (raced) {
+      if (stripeErrorCode(raced) !== "resource_already_exists") throw raced;
+      coupon = await gateway.retrieveCoupon(id);
+    }
+  }
+  if (!coupon.valid || coupon.amount_off !== amountOff || coupon.currency !== "usd" || coupon.duration !== "once") {
+    throw new SubscriptionError("configuration", "web-coupon-invalid", `Coupon ${id} does not take ${amountOff} cents off once.`);
+  }
+  return id;
+}
+
+/**
  * The credit for the unused time of a subscription's paid period, taken off an upgrade to
  * lifetime, so nobody pays twice for the same days.
  *
  * Ours, not Stripe's: lifetime is a one-off invoice, so Stripe has no proration for it. The base
- * is the amount before tax of the paid invoice's line with the latest `period.end` (on a plan
- * switch's invoice the yearly line, never the credit line before it), prorated by the time left
+ * is what was paid before tax, after any coupon, for the paid invoice's line with the latest
+ * `period.end` (on a plan switch's invoice the yearly line, never the credit line before it), prorated by the time left
  * and rounded down to a cent. `kept` is the share of that payment not refunded (a partial refund
  * by support credits only what the buyer still paid; a full refund credits nothing). Never
  * negative, and never more than leaves `price` at Stripe's minimum charge.
@@ -535,7 +590,7 @@ export function unusedTimeCredit(
     const start = row.period?.start;
     const end = row.period?.end;
     if (row.amount <= 0 || typeof start !== "number" || typeof end !== "number") continue;
-    if (!line || end > line.end) line = { amount: row.amount, start: start * 1000, end: end * 1000 };
+    if (!line || end > line.end) line = { amount: paidForLine(row), start: start * 1000, end: end * 1000 };
   }
   if (!line || line.end <= line.start) return 0;
   const left = line.end - Math.max(now.getTime(), line.start);
@@ -543,6 +598,11 @@ export function unusedTimeCredit(
   const share = Math.min(1, Math.max(0, kept));
   const credit = Math.floor((line.amount * share * left) / (line.end - line.start));
   return Math.max(0, Math.min(credit, price - MINIMUM_CHARGE_CENTS));
+}
+
+/** A line's amount less the coupons on it: a line lists its price in full. */
+function paidForLine(line: Pick<Stripe.InvoiceLineItem, "amount" | "discount_amounts">): number {
+  return line.amount - (line.discount_amounts ?? []).reduce((sum, row) => sum + row.amount, 0);
 }
 
 export interface BillingAddress {

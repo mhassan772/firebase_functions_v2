@@ -37,6 +37,20 @@ export interface AttemptCounter {
   lastAttemptMs: number;
 }
 
+/** How often one counter may count. */
+export interface CounterLimit {
+  count: number;
+  windowMs: number;
+}
+
+/** The counter after one more attempt, a passed window starting again; undefined when it is full. */
+export function nextCount(state: AttemptCounter | undefined, nowMs: number, limit: CounterLimit): AttemptCounter | undefined {
+  const open = state && nowMs - state.windowStartMs < limit.windowMs && nowMs >= state.windowStartMs;
+  const current = open ? state : { windowStartMs: nowMs, count: 0 };
+  if (current.count >= limit.count) return undefined;
+  return { windowStartMs: current.windowStartMs, count: current.count + 1, lastAttemptMs: nowMs };
+}
+
 export type WebPurchaseThrottleDecision =
   | { allowed: true; uid: AttemptCounter; ip?: AttemptCounter }
   | { allowed: false; reason: WebPurchaseThrottleReason };
@@ -99,14 +113,14 @@ export function firestoreWebPurchaseThrottle(
           limits
         );
         if (!decision.allowed) throw new WebPurchaseThrottledError(decision.reason);
-        transaction.set(uidRef, toDocument("uid", decision.uid, limits));
-        if (ipRef && decision.ip) transaction.set(ipRef, toDocument("ip", decision.ip, limits));
+        transaction.set(uidRef, counterDocument("uid", decision.uid, limits.windowMs));
+        if (ipRef && decision.ip) transaction.set(ipRef, counterDocument("ip", decision.ip, limits.windowMs));
       });
     },
   };
 }
 
-function readCounter(data: DocumentData | undefined): AttemptCounter | undefined {
+export function readCounter(data: DocumentData | undefined): AttemptCounter | undefined {
   if (!data) return undefined;
   const millis = (value: unknown): number => (value instanceof Timestamp ? value.toMillis() : 0);
   return {
@@ -116,12 +130,12 @@ function readCounter(data: DocumentData | undefined): AttemptCounter | undefined
   };
 }
 
-function toDocument(kind: "uid" | "ip", state: AttemptCounter, limits: WebPurchaseThrottleLimits) {
+export function counterDocument(kind: "uid" | "ip", state: AttemptCounter, windowMs: number): DocumentData {
   return {
     kind,
     count: state.count,
     windowStart: Timestamp.fromMillis(state.windowStartMs),
     lastAttemptAt: Timestamp.fromMillis(state.lastAttemptMs),
-    expiresAt: Timestamp.fromMillis(state.windowStartMs + limits.windowMs),
+    expiresAt: Timestamp.fromMillis(state.windowStartMs + windowMs),
   };
 }

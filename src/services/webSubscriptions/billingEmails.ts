@@ -43,6 +43,8 @@ export type BillingEmailLang = "ar" | "en";
 export interface BillingEmailFields {
   plan?: string;
   amount?: number;
+  /** What a campaign offer took off the first payment, a positive number. */
+  discount?: number;
   /** The credit for unused time (a plan switch, an upgrade to lifetime), a positive number. */
   credit?: number;
   /** An upgrade to lifetime: the plan whose unused time was credited and which has stopped. */
@@ -224,6 +226,7 @@ export function decideSlotEmails(notice: WebSyncNotice): BillingEmail[] {
       fields: {
         plan: entry.plan,
         amount: entry.amount,
+        ...(entry.discount ? { discount: entry.discount } : {}),
         tax: entry.tax,
         total: entry.total,
         currency: entry.currency,

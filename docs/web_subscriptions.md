@@ -19,15 +19,19 @@ Plans are `web_monthly`, `web_yearly` and `web_lifetime`, which are also the Str
 | `src/services/webSubscriptions/accountDeletion.ts` | The Stripe customer deletion the purge calls |
 | `src/services/webSubscriptions/accountState.ts` | The slots the callables read, the page states and the purchase blockers |
 | `src/handlers/webSubscriptionEventHandlers.ts` | The webhook and the event handler shared with reconcile |
-| `src/handlers/webCallableCommon.ts` | What the five callables share: dependencies, the sales gate, verified email, throttle, token checks, decline categories, error handling |
+| `src/services/webOffers/` | Campaign discounts (`grants.ts`: which one applies, what a paid purchase settles) and the app-to-page handoff (`handoff.ts`: codes and checkout passes) |
+| `src/handlers/webBuyer.ts` | `resolveWebBuyer`: session or checkout pass, the only place a pass is accepted |
+| `src/handlers/webHandoffHandlers.ts` | `startWebHandoff`, `exchangeWebHandoff` |
+| `src/handlers/webCallableCommon.ts` | What the purchase callables share: dependencies, the sales gate, verified email, throttle, token checks, decline categories, error handling |
 | `src/handlers/webPurchaseHandlers.ts` | `getWebPlans`, `startWebPurchase`, `finishWebPurchase` |
 | `src/handlers/webManageHandlers.ts` | `getWebSubscription`, `manageWebSubscription` |
 | `src/services/webSubscriptions/billingEmails.ts` | The outbox, which emails a sync calls for, the renewal reminder, the last-warning sweep |
 | `src/services/email/billingEmailTemplates.ts` | The billing emails' words, `formatMoney`, `formatDate` |
 | `src/handlers/webBillingEmailHandlers.ts` | The sender behind `sendWebBillingEmail` |
-| `src/functions/webSubscriptions/` | `stripeWebEvents`, the five callables, and the lazy live dependencies |
+| `src/functions/webSubscriptions/` | `stripeWebEvents`, the seven callables, and the lazy live dependencies |
 | `test/helpers/fakeStripeGateway.js` | The in-memory Stripe the tests use |
 | `test/webPurchase.test.js`, `test/integration/webPurchase.test.js` | The callables, without Firestore and against the emulator |
+| `test/webOffers.test.js`, `test/integration/webOffers.test.js` | The handoff, the pass and the discounts |
 | `scripts/stripe/verify-web-gateway.mjs` | The sandbox check of the live gateway, not part of `npm test` |
 | `scripts/stripe/verify-web-purchase.mjs` | The callables end to end against the sandbox and the emulator, not part of `npm test` |
 
@@ -57,9 +61,13 @@ Amounts are never in the config: each is read from the Stripe price with that lo
 
 **`web_purchases/{purchaseId}`**, the ledger. `purchaseId` is the first 32 hex characters of `sha256(uid + ":" + confirmationTokenId)`, so a retried purchase call lands on the same entry. Statuses: `pending` → `paid` | `failed` | `abandoned`; `paid` → `refunded` | `disputed` | `dispute_lost`; `disputed` → `paid` when the dispute is won. A partial refund sets `partialRefund` (cents) and nothing else. A plan switch (see `switch_yearly`) is an entry too, with `kind: "switch"`, `switchedFrom: "web_monthly"`, `plan: "web_yearly"`, `credit` (cents, positive) beside `amount`, `tax` and `total`, and its purchase id from `sha256(uid + ":" + attemptId)`. An upgrade to lifetime (see `buy_lifetime`) has `kind: "upgrade"`, `plan: "web_lifetime"`, `switchedFrom` the plan it stopped, `credit`, and no `stripe.subscriptionId`, since it pays a one-off invoice. No email, name, card number or address line is stored. An account's entries are read in pages of 200 by document id (no composite index), all of them, up to 2,000, past which the read stops with an error log (`web_ledger_read_capped`).
 
+A purchase entry also carries `discount` (cents, 0 without an offer), `offer: {grantId, campaignId, percentOff, amountOff} | null` and `campaignId | null`, the in-app campaign it counts for: the checkout pass's, else the offer's. `amount` is always the list price and `total = amount - discount - credit + tax`. Entries written before version 23 have none of the three.
+
+**`web_offer_grants/{campaignId}_{uid}`**, **`web_handoff_codes/{sha256(code)}`** and **`web_checkout_passes/{sha256(pass)}`**: see "Campaign offers and the checkout pass". No client reads or writes them. Codes and passes are removed by a TTL policy on `expiresAt`.
+
 **`web_stripe_events/{eventId}`**: `{type, created, receivedAt, source, outcome, expiresAt}`, claimed in a transaction, so an existing document means the event was handled or is being handled. `outcome` is `processing` while handled, then `ignored` or `synced_<sync outcome>`. A claim still `processing` five minutes after `receivedAt` belongs to a handler that died, and the next delivery or reconcile run takes it over (`reclaimed: true`). Removed by a TTL policy on `expiresAt`, 90 days after receipt.
 
-**`web_purchase_throttle/{uid_<uid> | ip_<sha256(ip)>}`**: `{kind, count, windowStart, lastAttemptAt, expiresAt}`, evaluated like `auth_email_throttle`: 10 attempts per uid and 30 per IP in 24 hours. Removed by a TTL policy on `expiresAt`.
+**`web_purchase_throttle/{uid_<uid> | ip_<sha256(ip)>}`**: `{kind, count, windowStart, lastAttemptAt, expiresAt}`, evaluated like `auth_email_throttle`: 10 attempts per uid and 30 per IP in 24 hours. The handoff keeps its own counters here under `handoff_uid_…` (30 codes in 24 hours) and `handoff_ip_…` (300 failed exchanges in an hour). Removed by a TTL policy on `expiresAt`.
 
 **The slot**: `subscription_store_state/{sha256(uid)}_web_{production|test}`, the sixth and seventh slots, after the manual one. A live key writes `production`, a sandbox key `test`. Besides the usual slot fields it holds `web: {customerId, subscriptionId?, purchaseId?, lastPaidInvoiceId?, lastPaidTaxed?, paidThrough?, plan, tier?, cancelAtPeriodEnd, needsAction, paymentFailed, readAt}`. `lastPaidTaxed` is `true` when the subscription's latest paid invoice (the one the sync already reads) carried tax, and is written only then: an untaxed slot keeps the shape it had before the field existed, so its next sync finds nothing changed and does not rewrite it, while a taxed slot written earlier is rewritten once to gain it. `purchaseReference` is the subscription id, or the invoice id for lifetime, and is copied to the master when web wins it. `WEB_SLOT_ENABLED` in `constants.ts` takes both slots out of every projection, like `MANUAL_SLOT_ENABLED`.
 
@@ -191,13 +199,13 @@ The note above every pay and confirm button (the purchase, the lifetime purchase
 
 ## Callables
 
-Five v1 `onCall` functions in europe-west2, each with `STRIPE_WEB_SECRET_KEY` (and `getWebPlans` with `STRIPE_WEB_PUBLISHABLE_KEY`). Amounts are integer cents, dates ISO 8601 strings. A refusal is an `HttpsError` whose `details.reason` names it; some carry more in `details`. App Check is recorded in the logs, not enforced.
+Seven v1 `onCall` functions in europe-west2. `startWebHandoff` and the five below have `STRIPE_WEB_SECRET_KEY` (and `getWebPlans` with `STRIPE_WEB_PUBLISHABLE_KEY`). Amounts are integer cents, dates ISO 8601 strings. A refusal is an `HttpsError` whose `details.reason` names it; some carry more in `details`. App Check is recorded in the logs, not enforced.
 
 ### Shared rules
 
-- **Caller.** Signed in and not anonymous, else `unauthenticated` with `signed_out` or `anonymous`.
+- **Caller.** Signed in and not anonymous, else `unauthenticated` with `signed_out` or `anonymous`. `getWebPlans`, `startWebPurchase`, `finishWebPurchase` and `getWebSubscription` also take `pass`, a checkout pass, in place of a sign-in (see "Campaign offers and the checkout pass").
 - **Request.** A plain object (null counts as `{}`) with only the listed keys, of the listed types, else `invalid-argument` / `invalid_request`.
-- **Verified email** (`getWebPlans`, `startWebPurchase` only). Read from the ID token of the call, never from the request: Google and Apple sign-ins count as verified; every other provider needs `email_verified` true and an email. Else `failed-precondition` / `email_unverified`.
+- **Verified email** (`getWebPlans`, `startWebPurchase` only). Read from the ID token of the call, never from the request: Google and Apple sign-ins count as verified; every other provider needs `email_verified` true and an email. Else `failed-precondition` / `email_unverified`. Not asked of a checkout pass, whose account was checked when its link was made.
 - **Sales gate.** `failed-precondition` / `sales_disabled` when no Stripe key is configured, or the key is a sandbox key and the caller is not in `testers`. `getWebPlans`, `startWebPurchase` and `manageWebSubscription`'s `quote_switch_yearly`, `switch_yearly`, `quote_lifetime` and `buy_lifetime` (each is a sale) also need `salesEnabled`, and refuse a deleted account like a purchase; everything else does not, so a buyer can finish, see and cancel a purchase while sales are off. `getWebPlans` also refuses it when the publishable key is missing or of the other mode.
 - **Deleted account** (`getWebPlans`, `startWebPurchase`). A uid with a tombstone in `deleted_accounts` is refused `permission-denied` / `account_deleted` (its ID token can outlive the deletion by an hour), and the customer mapping is never recreated for it.
 - **Throttle.** `startWebPurchase` and `manageWebSubscription` `replace_card`, `switch_yearly` and `buy_lifetime` count one attempt per uid and per caller IP: `resource-exhausted` / `throttled`, with `details.limit` `uid_day` or `ip_day`.
@@ -209,7 +217,9 @@ Five v1 `onCall` functions in europe-west2, each with `STRIPE_WEB_SECRET_KEY` (a
 
 ```
 { publishableKey, livemode, countryKnown, tier,
-  plans: [{plan, amount, currency, interval: "month" | "year" | null}],
+  plans: [{plan, amount, currency, interval: "month" | "year" | null,
+           offer?: {grantId, campaignId, percentOff, amountOff, discountedAmount, expiresAt}}],
+  serverNow,
   taxEnabled,
   current: {state, plan?} | null,
   storeSubscription: {platform: "apple" | "google", autoRenewing} | null,
@@ -222,15 +232,17 @@ Five v1 `onCall` functions in europe-west2, each with `STRIPE_WEB_SECRET_KEY` (a
   blockedCountry? }
 ```
 
+`offer` is the campaign discount this buyer has on the plan's first payment, before tax; `amount` stays the list price. `percentOff` is the campaign's percentage, or, when the minimum charge cut the discount, the real one rounded down. `offer.expiresAt` and `serverNow` are milliseconds, unlike the ISO dates elsewhere, so the page can count down by the server's clock.
+
 `blockedCountry` is the known country when it is blocked (from the known countries alone; the card is not known yet), so the page shows its notice before any card is entered; left out otherwise, and a page that does not know it treats it as not blocked.
 
 `plans` are the known tier's, in the order monthly, yearly, lifetime; a tier without a plan leaves it out (low has no monthly). `current.state` uses the states of `getWebSubscription`, and `current` is null for `none`. `already_subscribed` and `store_subscription_active` block monthly and yearly only; lifetime may be bought over either. `storeSubscription` is an active production Apple or Google slot (sandbox and test slots never count), an auto-renewing one first; only an auto-renewing one blocks.
 
 `premium` is every source of premium the account holds now, in the order web, Apple, Google, manual, built by `existingPremium` (`accountState.ts`), the one reader for it. A source is listed only while it gives premium, except a web subscription in `payment_failed` or `needs_action`, which is listed in that state. `renews` is true only when it will charge again on its own; `until` is the renewal date when it renews, else the day premium ends, and is absent for lifetime. The web date is `paidThrough`, not the slot's `expiresAt` with its grace margin; `lifetime` is web only and `grant` (the manual slot, read only while `MANUAL_SLOT_ENABLED`) manual only. Store sources are the production slots, `cancelling` when they do not renew. `premium` was added after the first page shipped; nothing else changed, so that page keeps working.
 
-### `startWebPurchase({plan, confirmationToken, acceptedTotal, billingState?, lang?, acknowledgeExisting?})`
+### `startWebPurchase({plan, confirmationToken, acceptedTotal, acceptedListAmount?, billingState?, lang?, acknowledgeExisting?})`
 
-`plan` is `web_monthly`, `web_yearly` or `web_lifetime`; `confirmationToken` a `ctoken_…` id; `acceptedTotal` the total the page showed (cents, tax included); `billingState` one of the thirteen province and territory codes (`CANADIAN_PROVINCES` in `pricing.ts`; anything else is `invalid_request`), applied only to a Canadian address with neither a province nor a postal code; `lang` `ar` or `en`; `acknowledgeExisting` a boolean, `true` once the buyer confirmed buying over premium from a store or a manual grant (the page sends it only then, since a backend without it refuses an unknown field). The token's `setup_future_usage` must be `off_session` for monthly and yearly and unset for lifetime.
+`plan` is `web_monthly`, `web_yearly` or `web_lifetime`; `confirmationToken` a `ctoken_…` id; `acceptedTotal` the total the page showed (cents, tax included); `acceptedListAmount` the plan's list price the page showed (cents, before discount and tax), which is what a renewal charges: when it differs from the server's, or is missing while a discount applies, the answer is a `reprice` even at an equal total; `billingState` one of the thirteen province and territory codes (`CANADIAN_PROVINCES` in `pricing.ts`; anything else is `invalid_request`), applied only to a Canadian address with neither a province nor a postal code; `lang` `ar` or `en`; `acknowledgeExisting` a boolean, `true` once the buyer confirmed buying over premium from a store or a manual grant (the page sends it only then, since a backend without it refuses an unknown field). The token's `setup_future_usage` must be `off_session` for monthly and yearly and unset for lifetime.
 
 Answers:
 
@@ -239,7 +251,7 @@ Answers:
 | `succeeded` | `purchaseId` | Paid; the slot is synced (after waiting up to 10 s for Stripe to show the payment) |
 | `requires_action` | `purchaseId`, `clientSecret` | Call `stripe.handleNextAction({clientSecret})`, then `finishWebPurchase({purchaseId})` |
 | `pending` | `purchaseId` | Only on a retried call whose first attempt did not get as far as a confirmation; poll `finishWebPurchase` |
-| `reprice` | `quote: {plan, tier, amount, tax, total, currency, reason}` | Nothing charged, nothing created at Stripe, no ledger entry. `reason` is `card_country`, `tax`, `both` or `price_changed`. Ask again and resend the same token with `acceptedTotal = quote.total` |
+| `reprice` | `quote: {plan, tier, amount, discount, tax, total, currency, reason}` | Nothing charged, nothing created at Stripe, no ledger entry. `amount` is the list price and `discount` what the offer that applies now takes off (0 without one). `reason` is `card_country`, `tax`, `both`, `price_changed` or `offer_ended`: the accepted total had a discount that has since expired, been used or been withdrawn. Ask again and resend the same token with `acceptedTotal = quote.total` and `acceptedListAmount = quote.amount` |
 
 Refusals, besides the shared ones, all `failed-precondition` unless noted:
 
@@ -251,6 +263,7 @@ Refusals, besides the shared ones, all `failed-precondition` unless noted:
 | `existing_premium` | No blocker applies, but `premium` holds a source other than `web` (a store subscription, renewing or cancelled but still running, or a manual grant) and `acknowledgeExisting` is not `true`; `details.premium` lists those sources as `getWebPlans` does. The purchase starts today and adds nothing to the days already held, so the buyer must confirm it first. Checked with the blockers, before the purchase lock and the token read: nothing is created at Stripe and no ledger entry is written. A web source never needs it |
 | `purchase_in_progress` | Another purchase of the account holds the lock: its entry is still `pending` and it started under ten minutes ago; or it is a plain purchase (no `kind`) that was paid under ten minutes ago and the web slot does not show yet (a subscription slot naming another purchase or none running, or no lifetime slot for a lifetime purchase; `paidButNotShown`, checked inside the lock's transaction and logged as `web_purchase_start_busy` with `reason: "paid_not_shown"`). Nothing is created at Stripe and no ledger entry is written; finish or fail the other one, or wait. A switch or an upgrade never takes the second rule, a refunded, failed or abandoned holder is not paid, and a holder of the other Stripe mode is ignored (the lock is shared by both modes). Since the refusal comes before any entry is written, a later attempt in the window, a declined one included, never becomes the holder |
 | `token_invalid` | The token is unknown, expired, already used, made with the wrong `setup_future_usage`, a retry of a purchase that was abandoned or failed for a reason other than a decline, or a purchase settled by another call before it was confirmed |
+| `purchase_not_started` | Stripe refused to create the subscription or the lifetime invoice as invalid (a coupon deleted since it was read, say). Nothing was charged; a draft invoice is deleted, the entry is `abandoned` (`create_<Stripe code>`) and the lock is released. Also from `buy_lifetime` |
 | `card_required` | The token is not a card (Link) |
 | `plan_unavailable` | The plan is not sold in the tier charged |
 | `country_unavailable` | `blockedCountryOf` finds a blocked country; `details.country` names it. The known countries are checked before the confirmation token is read; the card's and the billing country (from the token's `payment_method_preview`) right after it is read. Both come after the throttle and the guards, and before the price, the customer, the purchase lock, any ledger entry and anything at Stripe |
@@ -258,6 +271,29 @@ Refusals, besides the shared ones, all `failed-precondition` unless noted:
 | `card_declined` | `details.category` is `declined`, `insufficient_funds`, `expired_card`, `incorrect_details` or `authentication_failed`. The incomplete subscription is cancelled (or the invoice voided) and the entry is `failed` |
 
 The server decides the tier (the dearer of the known tier and the card's), the price (from Stripe by lookup key) and the total (with tax when switched on); the page's total is only compared with it. The billing address (country, province, postal code, city, lines, as far as the card form gave them) is saved on the Stripe customer on every purchase, after the lock; Stripe checks it (`tax.validate_location: "immediately"`) only while tax is on, so a Canadian who bought while tax was off may have no province or postal code on file. The purchase id is `sha256(uid:token)`, so a retried call with the same token returns that purchase's outcome and never charges again: `succeeded`, `requires_action`, `pending`, or the same `card_declined`. **The lock.** The pending ledger entry is created in one transaction with `web_customers/{uid}.activePurchase = {purchaseId, startedAt}`. Another purchase blocks it (`purchase_in_progress`) while that one's entry is `pending` and under ten minutes old; nothing unlocks explicitly, since a settled or stale holder stops blocking. When the previous holder was paid, the guards are checked again after a sync, so a tab that passed its guards while another tab was paying is refused (`already_subscribed`) before anything is created. Pending purchases older than ten minutes are synced and then stopped at Stripe and marked `abandoned`; one that turned out paid is left alone and the guards are checked again. Any failure between the lock and creating the Stripe objects marks the entry `abandoned` at once. Just before confirming, the entry is read again: if another call settled it, its Stripe side is stopped and nothing is charged. If Stripe's invoice total differs from the accepted total, nothing is charged, the entry is `abandoned` (`total_mismatch`) and the answer is a `reprice`.
+
+### Campaign offers and the checkout pass
+
+An in-app campaign (`inapp_campaigns`, see `src/services/inAppCampaigns/`) with a web offer sends the buyer from the app to `/subscribe` already known, without a sign-in on the page.
+
+**`startWebHandoff({campaignId})`**, called by the app with its session, answers `{url, expiresInSeconds: 120}`; `url` is `<ACCOUNTS_SITE_ORIGIN>/subscribe#h=<code>`; the environment variable of that name is read only under the Functions emulator. The campaign's `stats.taps` and `stats.grants` are added after the transaction, best effort (`web_handoff_count_failure`). The server checks again what it can judge. Refusals (`details.reason`):
+
+| `reason` | Code | When |
+|---|---|---|
+| `campaign_unavailable` | `failed-precondition` | No published copy, not live, outside its dates, or no web offer; or web sales are off for this account (the sales gate, testers included) |
+| `not_eligible` | `permission-denied` | The campaign's `sub` or `min_hours` does not fit the account, or it is a test copy and the account is not one of its testers |
+| `account_unavailable` | `failed-precondition` | A deleted account, or no verified email |
+| `too_many_requests` | `resource-exhausted` | 30 codes for the account in 24 hours |
+
+**`exchangeWebHandoff({code})`**, called by the page with no sign-in, answers `{pass, expiresAt, email, campaignId}` (`expiresAt` in milliseconds). A code works once, within two minutes. Unknown, used or expired, or an account deleted or disabled since: `failed-precondition` / `code_invalid`. Only a failed exchange counts against the caller's address; past 300 in an hour, further failures answer `resource-exhausted` / `throttled`, while a valid code still works.
+
+**The pass** lasts 30 minutes and is accepted by `resolveWebBuyer` in four callables only. A request with a `pass` is decided by it alone, whoever is signed in: unknown, expired, malformed, or of an account no longer in force is `failed-precondition` / `pass_invalid`, never a fall back to the session. `null` counts as not given. It is not a Firebase credential, so it reads nothing in Firestore and changes nothing about the account. Deleting its document revokes it at once. The Stripe customer's email comes from the Auth user. Codes and passes are 32 random bytes, stored only as their SHA-256.
+
+**The grant** is the discount one campaign gave one account: `{uid, campaignId, isTest, percentOff, plans, expiresAt, createdAt, usedAt, purchaseId}`, written by the first `startWebHandoff` and never renewed or changed by editing the campaign. Sending a test again deletes every grant of the test copy, used or not. It is open while `usedAt` is null, `expiresAt` is ahead and the campaign's `grantsRevoked` is not true; pausing or ending a campaign without revoking leaves it open. A pass brings its own grant and no other, open or not; a session gets the open grant with the largest discount on the plan, then the earlier deadline.
+
+**The discount** is `offerDiscount` in `pricing.ts`: the percentage rounded half up, never leaving less than `MINIMUM_CHARGE_CENTS`. It is worked out from the price really charged, so a card of a dearer tier changes it. At Stripe it is one coupon in cents, `mq_once_<cents>` (`duration: once`), made on first use, so Stripe never rounds and renewals are at the full price. It comes off before tax. `startWebPurchase` reads the grant again in the lock's transaction, so an offer that ends in that moment is answered `offer_ended` with nothing written; once an entry exists, its discount is frozen and a retry keeps it. Only a purchase on `/subscribe` is discounted, never the switch or the upgrade on `/manage`. A switch or an upgrade after a discounted payment credits what was paid, not the list price.
+
+**When the entry first leaves its unpaid statuses** (for `paid`, `refunded`, `disputed` or `dispute_lost`), the sync's transaction marks the grant used; only for `paid` it also adds to the campaign's `stats.purchases` and `stats.revenueCents` (the total charged). A purchase with a pass counts without a discount too; a test copy never counts. A purchase first seen disputed is not counted even if the dispute is won. The purchase confirmation email shows the discount between the price and the total, and under the renewal date the renewal amount (the list price).
 
 ### `finishWebPurchase({purchaseId})`
 
@@ -279,7 +315,7 @@ Syncs first when the account has a Stripe customer.
 
 `publishableKey` is returned here as well as by `getWebPlans`, because managing a subscription on the account page must work while sales are off; it is left out when the configured key does not match the gateway's mode.
 
-`amount` is the next renewal's price before tax (after a card change to a dearer tier, the new price), or what lifetime cost. `renewalTaxed` is `true` while `active` or `cancelling` when the slot's `web.lastPaidTaxed` is (the subscription's latest paid invoice carried tax), so the page says the amount is before tax; no future tax is worked out, and it costs no Stripe call or Firestore read beyond the sync and slot read the callable already makes. It is `false` otherwise, and was added after the first page shipped; the page reads a missing value as `false`. `renewsAt` is set while `active`; `endsAt` while `cancelling` (end of the paid period), `payment_failed` or `needs_action` (end of the grace), `ended`, and `lifetime` (99 years). `card` is the subscription's default card. `needs_action` (a renewal waiting for authentication) wins over `payment_failed`; past due beyond the grace still reads `payment_failed`.
+`amount` is the next renewal's price before tax (after a card change to a dearer tier, the new price), or what lifetime cost. `renewalTaxed` is `true` while `active` or `cancelling` when the slot's `web.lastPaidTaxed` is (the subscription's latest paid invoice carried tax), so the page says the amount is before tax; no future tax is worked out, and it costs no Stripe call or Firestore read beyond the sync and slot read the callable already makes. It is `false` otherwise, and was added after the first page shipped; the page reads a missing value as `false`. `renewsAt` is set while `active`; `endsAt` while `cancelling` (end of the paid period), `payment_failed` or `needs_action` (end of the grace), `ended`, and `lifetime` (99 years). `card` is the subscription's default card, left out for a buyer with a pass. `needs_action` (a renewal waiting for authentication) wins over `payment_failed`; past due beyond the grace still reads `payment_failed`.
 
 ### `manageWebSubscription({action, …})`
 
@@ -320,7 +356,7 @@ Each callable logs `<event>_start`, `_success`, `_rejection` (code, reason, cate
 
 ## Account deletion
 
-The purge's web step deletes the Stripe customer of the key's mode, which cancels its subscriptions. No mapping means no Stripe call. `web_customers/{uid}` and the uid throttle document are deleted only when that step went through; `web_purchases` entries stay with `uid` removed. See `docs/account_deletion.md`.
+The purge's web step deletes the Stripe customer of the key's mode, which cancels its subscriptions. No mapping means no Stripe call. `web_customers/{uid}` and the uid throttle document are deleted only when that step went through; `web_purchases` entries stay with `uid` and `offer` removed (a grant's id contains the uid); `discount` and `campaignId` stay. Grants, codes and passes are deleted. See `docs/account_deletion.md`.
 
 ## Secrets
 
@@ -353,11 +389,12 @@ It needs no Stripe key (Application Default Credentials, or the emulator with `F
 ## Before the first deploy
 
 - Create the three secrets.
-- Turn on TTL for `expiresAt` on the `web_stripe_events`, `web_purchase_throttle` and `web_email_outbox` collection groups (`gcloud firestore fields ttls update expiresAt --collection-group=<name> --enable-ttl`).
+- Turn on TTL for `expiresAt` on the `web_stripe_events`, `web_purchase_throttle`, `web_email_outbox`, `web_handoff_codes` and `web_checkout_passes` collection groups (`gcloud firestore fields ttls update expiresAt --collection-group=<name> --enable-ttl`).
 - Deploy the rules.
 - Deploy `stripeWebEvents` by name, register its URL in the Stripe Dashboard for the handled types, and store the signing secret as `STRIPE_WEB_WEBHOOK_SECRET`.
 - Redeploy `reconcileSubscriptions`, `deleteAccount`, `accountDeletedCleanup` and `sweepDeletedAccounts` by name, since each now mounts `STRIPE_WEB_SECRET_KEY`.
 - Deploy `getWebPlans`, `startWebPurchase`, `finishWebPurchase`, `getWebSubscription` and `manageWebSubscription` by name.
+- **Order for campaign offers (version 23):** rules, then the functions of that version's row by name, then the accounts page, before any campaign with a web offer is published. The page sends `pass` only after a campaign link, which the functions before this version refuse as an unknown field.
 - **Order for stage L:** deploy the accounts page (with its `/terms` rewrite and headers) before the functions, so `/terms` exists before an email links to it. Nothing in a request or an answer changes.
 - **Stage K** (the one account page) changes no request or answer, so page and functions deploy in any order. The functions deploy changes how the billing emails write money and adds the paid-but-not-shown refusal to `startWebPurchase`, an existing reason every page already handles.
 - **Order for stage J:** deploy the accounts page before these functions too. `startWebPurchase` then refuses full-price lifetime to a running web subscriber, and only the new page offers the upgrade on `/manage` and hides lifetime from `/subscribe` for them.
@@ -384,6 +421,8 @@ bash scripts/emulator/with-java.sh firebase emulators:exec --config firebase.int
 ```
 
 It seeds `web_pricing/config` (its uids as testers, SA as a low-tier and AE as a reduced country, since Stripe has no Egyptian or Turkish test cards) and attested store countries, then buys each plan, re-prices a low-tier account's US card, declines, refunds, disputes, cancels and resumes, replaces a card with a dearer-tier one, runs a failed renewal on a test clock into grace and `billing_retry`, rebuilds a deleted slot from the reconcile phase alone, and abandons a pending purchase through the sweep. It deletes its customers and its test clocks.
+
+With the argument `offer` only the campaign discounts run, bought with a checkout pass and no session: each plan and one cut by the minimum charge (the page's offer, the quote, ledger, Stripe invoice and charge to the cent, the grant used, the campaign's counters, Stripe's metadata, the next renewal at the full price), a yearly and a lifetime purchase taxed in Ontario, an offer that ended after the page showed it, and the credits of a switch and an upgrade ten days into a discounted month. The `mq_once_<cents>` coupons stay in the sandbox.
 
 With the argument `lifetime` only the upgrade runs, each scenario on its own test clock: from monthly ten days in (the invoice's lines and total against the quote, the subscription cancelled, then the clock past the old renewal date with no invoice, credit note or balance), from a yearly plan reached by the switch, and a card that fails when charged. `switch lifetime` runs both. With the argument `switch` (`... verify-web-purchase.mjs switch`) only the plan switch runs, each scenario on its own test clock whose customer carries no metadata (only the emulator's mapping names it): a switch end to end through the callables, ten days into a monthly subscription (quote, charge equal to the quote, Stripe's anchor and period, slot, ledger and email, the same attempt again), the renewal a year later as a plain yearly invoice, a card that fails when charged (`pm_card_chargeCustomerFail`), and a switch from a cancelled subscription. Completing a bank step needs a browser and is covered only by the fake.
 

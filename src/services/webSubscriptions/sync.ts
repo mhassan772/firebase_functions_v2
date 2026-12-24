@@ -15,6 +15,7 @@ import {
   timestampDate,
   webSlotIndex,
 } from "../subscriptions/persistence";
+import { prepareOfferSettlement, readCountedCampaigns } from "../webOffers/grants";
 import { customerIdFor, mappingFromData, WEB_CUSTOMERS_COLLECTION } from "./customers";
 import {
   ChargeFacts,
@@ -38,8 +39,8 @@ export const WEB_RENEWAL_SLACK_MS = 6 * HOUR_MS;
 export const WEB_GRACE_MS = 7 * 24 * HOUR_MS;
 
 const ENDED_SUBSCRIPTION_STATUSES = new Set(["canceled", "incomplete_expired"]);
-/** A ledger entry moving to `paid` from these was paid for the first time (not a won dispute). */
-const FIRST_PAYMENT_FROM = new Set(["pending", "failed", "abandoned"]);
+/** A ledger entry leaving these for any other status was charged for the first time (not a won dispute). */
+const UNPAID_STATUSES = new Set(["pending", "failed", "abandoned"]);
 /** Statuses a subscription reaches only after its first invoice was paid, and leaves only by ending. */
 const STARTED_OPEN_SUBSCRIPTION_STATUSES = new Set(["active", "trialing", "past_due", "unpaid", "paused"]);
 
@@ -626,7 +627,8 @@ export interface WebSyncResult {
  * Rebuilds the account's web slot from what Stripe holds now. The only writer of the web slot.
  *
  * Stripe is read first, then everything is written in one transaction modelled on
- * `applyManualMutation`: the slot, the master projection and the ledger statuses. Nothing is
+ * `applyManualMutation`: the slot, the master projection, the ledger statuses, and for a purchase
+ * charged for the first time its campaign grant and counters. Nothing is
  * written when the account has a tombstone, when it has no customer mapping for the gateway's
  * mode, or when the derived slot equals the stored one, so a webhook replay or a second sync
  * costs no writes. A read that began before the one behind the stored slot never overwrites it:
@@ -655,6 +657,7 @@ export async function syncWebEntitlement(
     const readStarted = clock();
     const entries = await listLedgerEntries(firestore, uid);
     const facts = await readWebStripeFacts(gateway, customerId, entries);
+    const countedCampaigns = await readCountedCampaigns(firestore, entries);
     const now = clock();
     const derivation = deriveWebSlot(facts, now);
 
@@ -687,14 +690,19 @@ export async function syncWebEntitlement(
       }
 
       const updates: Array<{ index: number; update: DocumentData }> = [];
-      const becamePaid: WebPurchaseEntry[] = [];
+      const settled: WebPurchaseEntry[] = [];
       ledgerSnapshots.forEach((snapshot, index) => {
         const entry = ledgerEntryFromData(snapshot.id, snapshot.data());
         if (!entry || entry.uid !== uid || !entry.stripe.invoiceId) return;
         const update = ledgerUpdate(entry, facts.invoices.get(entry.stripe.invoiceId), now);
         if (update) updates.push({ index, update });
-        if (update?.status === "paid" && FIRST_PAYMENT_FROM.has(entry.status)) becamePaid.push({ ...entry, status: "paid" });
+        if (update?.status && UNPAID_STATUSES.has(entry.status) && !UNPAID_STATUSES.has(update.status)) {
+          settled.push({ ...entry, status: update.status });
+        }
       });
+      const becamePaid = settled.filter((entry) => entry.status === "paid");
+
+      const settleOffers = await prepareOfferSettlement(transaction, firestore, settled, countedCampaigns, now);
 
       if (slotChanged && next) {
         transaction.set(state.slotRefs[slotIndex], next);
@@ -703,6 +711,7 @@ export async function syncWebEntitlement(
         projectMaster(transaction, state, states, nowStamp);
       }
       for (const { index, update } of updates) transaction.update(ledgerRefs[index], update);
+      await settleOffers();
       return {
         outcome: slotChanged ? ("written" as const) : ("unchanged" as const),
         ledgerUpdates: updates.length,

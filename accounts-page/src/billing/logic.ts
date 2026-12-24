@@ -14,6 +14,20 @@ export interface PlanOffer {
   amount: number;
   currency: string;
   interval: "month" | "year" | null;
+  /// The account's own discount on this plan; missing means none.
+  offer?: AccountOffer;
+}
+
+/// A discount one account holds on a plan's first payment, as the server priced it. Amounts are
+/// integer cents before tax.
+export interface AccountOffer {
+  grantId: string;
+  campaignId: string;
+  percentOff: number;
+  amountOff: number;
+  discountedAmount: number;
+  /// Milliseconds, by the server's clock.
+  expiresAt: number;
 }
 
 export interface StoreSubscription {
@@ -48,17 +62,22 @@ export interface PlansResponse {
   premium?: PremiumSource[];
   /// The account's known country when this site does not sell there; missing means not blocked.
   blockedCountry?: string;
+  /// The server's clock when it answered, in milliseconds; missing from a backend older than this page.
+  serverNow?: number;
 }
 
 /// What a re-price answer shows; nothing was charged.
 export interface Quote {
   plan: Plan;
   tier: string;
+  /// The plan's price before any discount and before tax.
   amount: number;
+  /// What a discount takes off `amount`; see `quoteDiscount` when it is missing.
+  discount?: number;
   tax: number;
   total: number;
   currency: string;
-  reason: "card_country" | "tax" | "both" | "price_changed";
+  reason: "card_country" | "tax" | "both" | "price_changed" | "offer_ended";
 }
 
 export type StartResult =
@@ -284,8 +303,11 @@ export function confirmationFor(response: Pick<PlansResponse, "premium">): { ren
   return { renewingStores };
 }
 
-/// The plan picked when the purchase opens: yearly when sold, else the first one.
+/// The plan picked when the purchase opens: yearly when sold, else the first one; when some plans
+/// are discounted, the same choice among those.
 export function defaultPlan(offers: readonly PlanOffer[]): Plan | null {
+  const discounted = offers.filter((offer) => offer.offer);
+  if (discounted.length > 0 && discounted.length < offers.length) return defaultPlan(discounted);
   return offers.find((offer) => offer.plan === "web_yearly")?.plan ?? offers[0]?.plan ?? null;
 }
 
@@ -303,15 +325,41 @@ export function savedPercent(tierPlans: readonly PlanOffer[]): number {
 }
 
 /// The total the pay button states and `acceptedTotal` carries: the quote's when the server
-/// re-priced this plan, else the plan's price.
+/// re-priced this plan, else the plan's price after its discount.
 export function shownTotal(offer: PlanOffer, quote: Quote | null): number {
-  return quote && quote.plan === offer.plan ? quote.total : offer.amount;
+  return quote && quote.plan === offer.plan ? quote.total : offer.offer?.discountedAmount ?? offer.amount;
+}
+
+/// What a quote's total has taken off its price. Read from the amounts when the server names none,
+/// so the breakdown shown always adds up to the total.
+export function quoteDiscount(quote: Quote): number {
+  return quote.discount ?? Math.max(0, quote.amount + quote.tax - quote.total);
+}
+
+/// The plan's list price as the page shows it, which is what a renewal costs before tax: the
+/// server re-prices when it is not what it would charge then, even if today's total is right.
+export function shownListAmount(offer: PlanOffer, quote: Quote | null): number {
+  return quote && quote.plan === offer.plan ? quote.amount : offer.amount;
+}
+
+/// What a renewal costs after a discounted first payment, before tax when today's total carries
+/// some; null when nothing renews or no discount sets the two apart.
+export function renewalPrice(offer: PlanOffer, quote: Quote | null, s: Strings, lang: Lang): string | null {
+  const priced = quote && quote.plan === offer.plan ? quote : null;
+  if (!offer.interval || !(priced ? quoteDiscount(priced) > 0 : offer.offer)) return null;
+  const price = formatMoney(shownListAmount(offer, priced), offer.currency, lang);
+  return priced && priced.tax > 0 ? s.plusTax(price) : price;
 }
 
 /// Whether a re-price only adds tax to the price shown, which the page presents as the total with
 /// tax rather than as a change of price.
 export function onlyTaxAdded(offer: PlanOffer, quote: Quote): boolean {
-  return quote.reason === "tax" && quote.amount === offer.amount && quote.currency === offer.currency;
+  return (
+    quote.reason === "tax" &&
+    quote.amount === offer.amount &&
+    quoteDiscount(quote) === (offer.offer?.amountOff ?? 0) &&
+    quote.currency === offer.currency
+  );
 }
 
 /// The address of the terms in the page's language; the link that names it opens a new tab, so
@@ -330,8 +378,15 @@ export function termsSentence(s: Strings): { before: string; link: string; after
 
 /// The one note above the pay button: the total today, how it renews or that it never does, and
 /// no refunds. The page follows it with the sentence accepting the terms.
-export function payNote(offer: PlanOffer, total: number, s: Strings, lang: Lang): string {
+///
+/// A discount is for the first payment only, so with one the note names the full price a renewal
+/// costs, before tax when today's total carries some.
+export function payNote(offer: PlanOffer, total: number, s: Strings, lang: Lang, quote: Quote | null = null): string {
   const today = formatMoneyInFull(total, offer.currency, lang);
+  const full = renewalPrice(offer, quote, s, lang);
+  if (full) {
+    return offer.interval === "month" ? s.payNoteOfferMonthly(today, full) : s.payNoteOfferYearly(today, full);
+  }
   switch (offer.interval) {
     case "month":
       return s.payNoteMonthly(today);
@@ -340,6 +395,106 @@ export function payNote(offer: PlanOffer, total: number, s: Strings, lang: Lang)
     default:
       return s.payNoteLifetime(today);
   }
+}
+
+// ---------------------------------------------------------------------------
+// The account's own discount
+
+/// One discount as the strip above the plans shows it: a grant can cover several plans, and a
+/// signed-in account can hold a different one for each.
+export interface OfferGroup {
+  grantId: string;
+  percentOff: number;
+  plans: Plan[];
+  expiresAt: number;
+}
+
+/// The discounts on the plans for sale, the one that ends first at the top.
+export function offerGroups(offers: readonly PlanOffer[]): OfferGroup[] {
+  const groups = new Map<string, OfferGroup>();
+  for (const { plan, offer } of offers) {
+    if (!offer) continue;
+    const group = groups.get(offer.grantId);
+    if (group) group.plans.push(plan);
+    else groups.set(offer.grantId, { grantId: offer.grantId, percentOff: offer.percentOff, plans: [plan], expiresAt: offer.expiresAt });
+  }
+  return [...groups.values()].sort((a, b) => a.expiresAt - b.expiresAt);
+}
+
+/// The strip's title: the discount and, when it is on one plan, which.
+export function offerTitle(group: Pick<OfferGroup, "percentOff" | "plans">, s: Strings): string {
+  if (group.plans.length !== 1) return s.offerTitle(group.percentOff);
+  switch (group.plans[0]) {
+    case "web_monthly":
+      return s.offerTitleMonthly(group.percentOff);
+    case "web_yearly":
+      return s.offerTitleYearly(group.percentOff);
+    case "web_lifetime":
+      return s.offerTitleLifetime(group.percentOff);
+  }
+}
+
+/// A discounted plan's price in the pieces the page lays out: the list price to strike through,
+/// what is paid now, and what a renewal costs; null without a discount.
+export function offerPrice(plan: PlanOffer, s: Strings, lang: Lang): { before: string; now: string; renews: string | null } | null {
+  if (!plan.offer) return null;
+  const before = formatMoney(plan.amount, plan.currency, lang);
+  const now = formatMoney(plan.offer.discountedAmount, plan.currency, lang);
+  switch (plan.interval) {
+    case "month":
+      return { before, now: s.firstMonth(now), renews: s.offerRenews(s.perMonth(before)) };
+    case "year":
+      return { before, now: s.firstYear(now), renews: s.offerRenews(s.perYear(before)) };
+    default:
+      return { before, now: s.once(now), renews: null };
+  }
+}
+
+/// How far the server's clock is ahead of this device's, from the moment an answer arrived. The
+/// time the answer took makes the countdown end a moment late, never before the server's deadline.
+export function clockOffset(serverNow: number | undefined, now: number): number {
+  return typeof serverNow === "number" && Number.isFinite(serverNow) ? serverNow - now : 0;
+}
+
+/// The countdown's boxes for the time left: a number and its unit, from the largest unit that is
+/// not zero down to seconds. A started second counts as whole, so zero shows only at the deadline.
+export function countdownUnits(leftMs: number, s: Strings, lang: Lang): { value: string; label: string }[] {
+  const seconds = Math.max(0, Math.ceil(leftMs / 1000));
+  const units = [
+    { count: Math.floor(seconds / 86400), label: s.countdownDays },
+    { count: Math.floor(seconds / 3600) % 24, label: s.countdownHours },
+    { count: Math.floor(seconds / 60) % 60, label: s.countdownMinutes },
+    { count: seconds % 60, label: s.countdownSeconds },
+  ];
+  const first = units.findIndex((unit) => unit.count > 0);
+  return units
+    .slice(first === -1 ? units.length - 1 : first)
+    .map(({ count, label }) => ({ value: new Intl.NumberFormat(locale(lang)).format(count), label: label(count) }));
+}
+
+/// The deadline in words with its time, in the buyer's own time zone: what a screen reader hears
+/// in place of the countdown.
+export function formatDeadline(ms: number, lang: Lang, timeZone?: string): string {
+  return isolate(new Intl.DateTimeFormat(locale(lang), { dateStyle: "long", timeStyle: "short", timeZone }).format(new Date(ms)), lang);
+}
+
+/// The plans with the discounts `ended` picks out taken off, back at their list price.
+export function withoutOffers(answer: PlansAnswer, ended: (offer: AccountOffer) => boolean): PlansAnswer {
+  if ("refusal" in answer) return answer;
+  const plans = answer.plans.plans.map((plan) => {
+    if (!plan.offer || !ended(plan.offer)) return plan;
+    const { offer: _ended, ...listed } = plan;
+    return listed;
+  });
+  return { plans: { ...answer.plans, plans } };
+}
+
+/// Whether a purchase differs from the one on screen only in its prices, so they can change in
+/// place and the card details already typed stay.
+export function onlyPricesDiffer(shown: Purchase, next: Purchase): boolean {
+  const shape = (purchase: Purchase) =>
+    JSON.stringify([purchase.offers.map((offer) => [offer.plan, offer.currency]), purchase.unavailable, purchase.unknownCountry, purchase.confirm]);
+  return shape(shown) === shape(next);
 }
 
 export type ElementsKind = "subscription" | "payment" | "setup";
@@ -415,8 +570,14 @@ export type Refusal =
         | "purchaseNotFound"
         | "noActionRequired"
         | "purchaseInProgress"
+        /// Stripe refused to start the purchase; nothing was charged and trying again works.
+        | "purchaseNotStarted"
         | "accountDeleted"
         | "signedOut"
+        /// The checkout pass is unknown or expired.
+        | "passInvalid"
+        /// The code from the app is unknown, used or expired.
+        | "codeInvalid"
         | "noAnswer"
         | "generic";
     };
@@ -427,6 +588,9 @@ export function refusalFrom(error: unknown): Refusal {
   const record = (error ?? {}) as { code?: unknown; message?: unknown; details?: unknown };
   const code = typeof record.code === "string" ? record.code : "";
   const details = (record.details && typeof record.details === "object" ? record.details : {}) as Record<string, unknown>;
+  // Before the code: whichever one these come with, it is the reason that says what to do.
+  if (details.reason === "pass_invalid") return { kind: "passInvalid" };
+  if (details.reason === "code_invalid") return { kind: "codeInvalid" };
   switch (code) {
     case "functions/unauthenticated":
       return { kind: "signedOut" };
@@ -486,6 +650,8 @@ export function refusalFrom(error: unknown): Refusal {
       return { kind: "purchaseNotFound" };
     case "purchase_in_progress":
       return { kind: "purchaseInProgress" };
+    case "purchase_not_started":
+      return { kind: "purchaseNotStarted" };
     case "existing_premium":
       return { kind: "existingPremium" };
     case "account_deleted":
@@ -493,6 +659,11 @@ export function refusalFrom(error: unknown): Refusal {
     default:
       return { kind: "generic" };
   }
+}
+
+/// Whether a refusal ends the buyer's session here, a sign-in or a pass alike.
+export function endsSession(refusal: Refusal): boolean {
+  return refusal.kind === "signedOut" || refusal.kind === "accountDeleted" || refusal.kind === "passInvalid";
 }
 
 /// The `startWebPurchase` request for one press of the pay button.
@@ -517,6 +688,7 @@ export function purchaseRequest(options: {
     plan: options.offer.plan,
     confirmationToken: options.freshTokenId,
     acceptedTotal: shownTotal(options.offer, options.quote),
+    acceptedListAmount: shownListAmount(options.offer, options.quote),
     ...(options.province ? { billingState: options.province } : {}),
     lang: options.lang,
     ...(options.acknowledged ? { acknowledgeExisting: true as const } : {}),
@@ -592,6 +764,8 @@ export type Section =
   | { kind: "payByCard"; platform: StorePlatform; until?: string; lifetime: Purchase | null }
   | { kind: "continueAfter"; purchase: Purchase }
   | { kind: "purchase"; purchase: Purchase }
+  /// In place of everything that manages a subscription, for a buyer holding only a checkout pass.
+  | { kind: "signInToManage" }
   /// Shown wherever something would be sold, when the known country is one this site does not sell in.
   /// `subscribed`: the account already has a subscription (from a store or this site), so the
   /// notice does not send it to subscribe in the app.
@@ -719,6 +893,29 @@ export function lifetimePurchaseIn(view: AccountView, slot: string): Purchase | 
   return null;
 }
 
+/// The purchase on screen: the page's own, or the lifetime one in the panel opened from `slot`.
+export function purchaseIn(view: AccountView, slot: string | null): Purchase | null {
+  if (slot !== null) return lifetimePurchaseIn(view, slot);
+  const section = view.sections.find((candidate) => candidate.kind === "purchase" || candidate.kind === "continueAfter");
+  return section?.kind === "purchase" || section?.kind === "continueAfter" ? section.purchase : null;
+}
+
+/// Who is buying: someone signed in, or someone the app sent with a checkout pass.
+export type Buyer = "session" | "pass";
+
+/// The view for a checkout pass, which buys and does nothing else: every control that changes a
+/// subscription gives way to one line asking for a normal sign-in. A blocked-country notice that
+/// stood for an upgrade goes with it.
+function buyingOnly(view: AccountView): AccountView {
+  const managed = view.cancel || view.sections.some((section) => section.kind === "card" || section.kind === "upgrade");
+  if (!managed) return view;
+  const upgradable = view.status.kind === "active" || view.status.kind === "cancelling";
+  const sections = view.sections.filter(
+    (section) => section.kind !== "card" && section.kind !== "upgrade" && !(upgradable && section.kind === "countryUnavailable"),
+  );
+  return { ...view, primary: null, sections: [{ kind: "signInToManage" }, ...sections], cancel: false };
+}
+
 /// The pay button's state: busy, waiting for the card form, or waiting for the "I understand"
 /// tick, each said through the region that explains it.
 export function payButtonState(options: { busy: boolean; cardReady: boolean; waitingForTick: boolean; errorId: string | null; quote: boolean }): {
@@ -736,7 +933,18 @@ export function payButtonState(options: { busy: boolean; cardReady: boolean; wai
 /// The whole page for an account: the status, the one primary control, the sections in order and
 /// whether the cancel link shows. The first matching state wins; the route renders only this.
 /// `pending` is a purchase this tab made that the account may not show yet (`pendingAfterLoad`).
-export function accountView(subscription: SubscriptionResponse, answer: PlansAnswer, now: number, pending: PendingPurchase | null = null): AccountView {
+export function accountView(
+  subscription: SubscriptionResponse,
+  answer: PlansAnswer,
+  now: number,
+  pending: PendingPurchase | null = null,
+  buyer: Buyer = "session",
+): AccountView {
+  const view = fullView(subscription, answer, now, pending);
+  return buyer === "pass" ? buyingOnly(view) : view;
+}
+
+function fullView(subscription: SubscriptionResponse, answer: PlansAnswer, now: number, pending: PendingPurchase | null): AccountView {
   const others = otherSources(subscription, answer, now);
   const twice = doubleSubscriptionStore(subscription);
   // The paying-twice warning names the store, so its line would say it twice.

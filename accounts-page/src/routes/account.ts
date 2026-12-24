@@ -1,4 +1,5 @@
-/// `/subscribe` and `/manage`: one page for the signed-in account's Premium. `accountView` decides
+/// `/subscribe` and `/manage`: one page for an account's Premium, signed in or, for buying only,
+/// with a checkout pass from the app. `accountView` decides
 /// what it shows; this file only renders that and runs the payments and changes it offers.
 ///
 /// The server decides every price. The page sends the total it showed; a different total comes
@@ -10,15 +11,20 @@ import type { ConfirmationToken } from "@stripe/stripe-js";
 import { h } from "../dom";
 import { STRINGS, langFromParam, type Lang, type Strings } from "../i18n";
 import { announce, clearAnnouncements, focusLanguageToggle, focusSelector, heading, renderShell } from "../shell";
-import { finishWebPurchase, getWebPlans, getWebSubscription, manageWebSubscription, startWebPurchase } from "../billing/api";
+import { finishWebPurchase, getWebPlans, getWebSubscription, manageWebSubscription, startWebPurchase, type Caller } from "../billing/api";
 import {
   accountView,
   asksForProvince,
   cardText,
+  clockOffset,
+  countdownUnits,
   defaultPlan,
   elementsKindFor,
+  endsSession,
   formatDate,
+  formatDeadline,
   formatMoney,
+  isolate,
   isPlan,
   keepsAttempt,
   keepsPending,
@@ -30,14 +36,21 @@ import {
   provinceAnswer,
   countryName,
   countryNoticeText,
+  offerGroups,
+  offerPrice,
+  offerTitle,
+  onlyPricesDiffer,
   onlyTaxAdded,
   payButtonState,
   payNote,
   pendingAfterLoad,
   planName,
   plansDisagree,
+  purchaseIn,
   purchaseRequest,
+  quoteDiscount,
   refusalFrom,
+  renewalPrice,
   replaceCardRequest,
   shownTotal,
   statusText,
@@ -45,6 +58,8 @@ import {
   switchRequest,
   termsHref,
   switchSummary,
+  withoutOffers,
+  type AccountOffer,
   type AccountView,
   type DeclineCategory,
   type LifetimeQuote,
@@ -63,21 +78,26 @@ import {
   type SwitchResult,
   type SwitchSummary,
 } from "../billing/logic";
+import { pendingPurchaseKeys } from "../billing/pass";
 import { destroyPayment, mountPayment, paymentHost, stripeFor, updatePayment, type CardFormStatus, type MountedPayment } from "../billing/stripe";
 import {
   accountLine,
   compact,
   createGate,
   externalLink,
+  gateNotice,
   gateStep,
   loadingStep,
   notice,
+  passLine,
   Regions,
   signOutButton,
   sleep,
   storeManageLink,
+  takeHandoffCode,
   termsLine,
   type GateChange,
+  type GateNotice,
 } from "../billing/ui";
 
 type View = { kind: "gate" } | { kind: "loading" } | { kind: "loadFailed"; refusal: Refusal } | { kind: "ready" };
@@ -165,12 +185,43 @@ const form = {
   /// The buyer ticked «فهمت ذلك» over premium from a store or a manual grant.
   acknowledged: false,
   acknowledgeError: false,
+  /// The countdown reached zero on this page, which says so where the offer was.
+  offerEnded: false,
 };
 
-const gate = createGate({ lang: () => lang, onChange: onGateChange });
+/// The countdown of the discounts on show.
+const countdown = {
+  timer: undefined as ReturnType<typeof setInterval> | undefined,
+  /// The server's clock less this device's, from the last plans answer.
+  offset: 0,
+  /// The plans are being read again because an offer ended.
+  refreshing: false,
+};
+
+const gate = createGate({
+  lang: () => lang,
+  onChange: onGateChange,
+  busy: () => page.busy !== null,
+  onPassExpired: () => void endPass(passNotice()),
+});
 
 function t(): Strings {
   return STRINGS[lang];
+}
+
+/// Who the purchase calls are for; null before the gate has let anyone in.
+function caller(): Caller | null {
+  return gate.session && (gate.pass || gate.signedIn) ? { app: gate.session.app, pass: gate.pass?.pass ?? null } : null;
+}
+
+/// The sign-in or the pass on this page now, compared after a wait to drop an answer that belongs
+/// to the one before.
+function holder(): object | null {
+  return gate.pass ?? gate.signedIn;
+}
+
+function viewOf(sub: SubscriptionResponse, answer: PlansAnswer): AccountView {
+  return accountView(sub, answer, Date.now(), pending, gate.pass ? "pass" : "session");
 }
 
 // ---------------------------------------------------------------------------
@@ -178,8 +229,9 @@ function t(): Strings {
 
 function onGateChange(change: GateChange) {
   // However the session ended, the next account in this tab never starts from this one's purchase.
-  if (gate.phase !== "signedIn") pending = null;
-  if (gate.phase === "signedIn") {
+  const entered = gate.phase === "signedIn" || gate.phase === "buying";
+  if (!entered) pending = null;
+  if (entered) {
     void load({ before: change.announce });
     return;
   }
@@ -192,8 +244,9 @@ function onGateChange(change: GateChange) {
 /// shows the account with focus on the page's heading. `before` is said as loading starts, and
 /// `announce` before the status once it is shown; `loadingFocus` is where focus waits meanwhile.
 async function load(options: { before?: string; announce?: string; loadingFocus?: string } = {}) {
-  const session = gate.session;
-  if (!session) return;
+  const buyer = caller();
+  if (!buyer) return;
+  const who = holder();
   closePanel();
   resetForm();
   page.busy = null;
@@ -203,16 +256,11 @@ async function load(options: { before?: string; announce?: string; loadingFocus?
   if (options.before) announce(options.before);
   let loaded: [SubscriptionResponse, PlansAnswer];
   try {
-    loaded = await Promise.all([
-      getWebSubscription(session.app),
-      getWebPlans(session.app, lang).then(
-        (plans): PlansAnswer => ({ plans }),
-        (error): PlansAnswer => ({ refusal: refusalFrom(error) }),
-      ),
-    ]);
+    loaded = await Promise.all([getWebSubscription(buyer), plansFor(buyer)]);
   } catch (error) {
+    if (who !== holder()) return;
     const refusal = refusalFrom(error);
-    if (refusal.kind === "signedOut" || refusal.kind === "accountDeleted") {
+    if (endsSession(refusal)) {
       await signOutFor(refusal);
       return;
     }
@@ -225,44 +273,48 @@ async function load(options: { before?: string; announce?: string; loadingFocus?
   let answer = loaded[1];
   if ("plans" in answer && plansDisagree(sub, answer.plans)) {
     // The plans were read before the subscription call's sync: read them once more.
-    answer = await plansFor(session.app);
+    answer = await plansFor(buyer);
   }
-  if ("refusal" in answer && (answer.refusal.kind === "signedOut" || answer.refusal.kind === "accountDeleted")) {
+  // The pass ran out, or a new code took over, while the answers were on their way.
+  if (who !== holder()) return;
+  if ("refusal" in answer && endsSession(answer.refusal)) {
     await signOutFor(answer.refusal);
     return;
   }
   subscription = sub;
   plansAnswer = answer;
-  const now = Date.now();
-  pending = pendingAfterLoad(pending ?? readPending(), sub, now);
+  pending = pendingAfterLoad(pending ?? readPending(), sub, Date.now());
   if (!pending) forgetPending();
-  account = accountView(sub, answer, now, pending);
+  account = viewOf(sub, answer);
   view = { kind: "ready" };
   render({ focus: "h1" });
   announce(loadAnnouncement(options.announce, statusTitle()));
 }
 
-function plansFor(app: Parameters<typeof getWebPlans>[0]): Promise<PlansAnswer> {
-  return getWebPlans(app, lang).then(
-    (plans): PlansAnswer => ({ plans }),
+function plansFor(buyer: Caller): Promise<PlansAnswer> {
+  return getWebPlans(buyer, lang).then(
+    (plans): PlansAnswer => {
+      countdown.offset = clockOffset(plans.serverNow, Date.now());
+      return { plans };
+    },
     (error): PlansAnswer => ({ refusal: refusalFrom(error) }),
   );
 }
 
 /// Reads the plans again after they failed, leaving the rest of the page as it is.
 async function reloadPlans() {
-  const session = gate.session;
-  if (page.busy || !session || !subscription) return;
+  const buyer = caller();
+  if (page.busy || !buyer || !subscription) return;
   setBusy("pay");
-  const answer = await plansFor(session.app);
-  if ("refusal" in answer && (answer.refusal.kind === "signedOut" || answer.refusal.kind === "accountDeleted")) {
+  const answer = await plansFor(buyer);
+  if ("refusal" in answer && endsSession(answer.refusal)) {
     await signOutFor(answer.refusal);
     return;
   }
   page.busy = null;
   plansAnswer = answer;
   resetForm();
-  account = accountView(subscription, answer, Date.now(), pending);
+  account = viewOf(subscription, answer);
   render({ focus: "h1" });
   announce(loadAnnouncement(undefined, statusTitle()));
 }
@@ -270,27 +322,28 @@ async function reloadPlans() {
 // The tab's memory of a pending purchase, kept in session storage so a reload keeps it, and keyed
 // by the account so another account signed in on this tab never inherits it.
 
-function pendingKey(): string | null {
-  const uid = gate.signedIn?.user.uid;
-  return uid ? `mantooq.pendingPurchase.${uid}` : null;
+/// The first key is the one written; a sign-in also reads what was bought with a pass.
+function pendingKeys(): string[] {
+  return gate.pass ? pendingPurchaseKeys({ email: gate.pass.email }) : pendingPurchaseKeys({ uid: gate.signedIn?.user.uid, email: gate.signedIn?.user.email });
 }
 
 function readPending(): PendingPurchase | null {
-  const key = pendingKey();
-  if (!key) return null;
-  try {
-    const value = JSON.parse(sessionStorage.getItem(key) ?? "null") as Partial<PendingPurchase> | null;
-    return value && typeof value.purchaseId === "string" && isPlan(value.plan) && typeof value.at === "number"
-      ? { purchaseId: value.purchaseId, plan: value.plan, at: value.at }
-      : null;
-  } catch {
-    return null;
+  for (const key of pendingKeys()) {
+    try {
+      const value = JSON.parse(sessionStorage.getItem(key) ?? "null") as Partial<PendingPurchase> | null;
+      if (value && typeof value.purchaseId === "string" && isPlan(value.plan) && typeof value.at === "number") {
+        return { purchaseId: value.purchaseId, plan: value.plan, at: value.at };
+      }
+    } catch {
+      // Nothing readable under this key.
+    }
   }
+  return null;
 }
 
 function rememberPending(purchaseId: string, plan: Plan) {
   pending = { purchaseId, plan, at: Date.now() };
-  const key = pendingKey();
+  const [key] = pendingKeys();
   if (!key) return;
   try {
     sessionStorage.setItem(key, JSON.stringify(pending));
@@ -301,26 +354,27 @@ function rememberPending(purchaseId: string, plan: Plan) {
 
 function forgetPending() {
   pending = null;
-  const key = pendingKey();
-  if (!key) return;
-  try {
-    sessionStorage.removeItem(key);
-  } catch {
-    // Nothing stored.
+  for (const key of pendingKeys()) {
+    try {
+      sessionStorage.removeItem(key);
+    } catch {
+      // Nothing stored.
+    }
   }
 }
 
 /// "Check again" while a purchase is confirming: asks the server where it stands. A failed or
 /// unknown purchase is forgotten and the purchase is offered again; otherwise the page reloads.
 async function runCheckAgain() {
-  if (page.busy || !pending || !gate.session) return;
+  const buyer = caller();
+  if (page.busy || !pending || !buyer) return;
   setBusy("check", t().checkingPayment);
   let outcome: "succeeded" | "pending" | "failed" | "notFound" | "noAnswer";
   try {
-    outcome = (await finishWebPurchase(gate.session.app, pending.purchaseId)).status;
+    outcome = (await finishWebPurchase(buyer, pending.purchaseId)).status;
   } catch (error) {
     const refusal = refusalFrom(error);
-    if (refusal.kind === "signedOut" || refusal.kind === "accountDeleted") {
+    if (endsSession(refusal)) {
       await signOutFor(refusal);
       return;
     }
@@ -339,11 +393,37 @@ async function runCheckAgain() {
 }
 
 async function signOutFor(refusal: Refusal) {
+  if (gate.pass && refusal.kind !== "accountDeleted") {
+    await endPass(passNotice());
+    return;
+  }
   closePanel();
   resetForm();
   page.busy = null;
   pending = null;
+  if (gate.pass) {
+    await gate.endPass(null);
+    announce(t().accountDeleted);
+    return;
+  }
   await gate.signOut(refusal.kind === "accountDeleted" ? t().accountDeleted : undefined);
+}
+
+/// Leaves the pass behind and shows the sign-in; a purchase still being confirmed stays in the
+/// tab's storage for the same account's sign-in.
+async function endPass(why: GateNotice | null) {
+  closePanel();
+  resetForm();
+  page.busy = null;
+  page.error = null;
+  pending = null;
+  await gate.endPass(why);
+}
+
+/// What to say when the pass runs out: never "tap the offer again" to someone who has paid.
+function passNotice(): GateNotice {
+  if (pending) return "passEndedPaying";
+  return subscription && subscription.state !== "none" && subscription.state !== "ended" ? "passEndedSubscribed" : "passEnded";
 }
 
 /// After an action: shows the new state and says what happened.
@@ -419,7 +499,7 @@ const RETURN_FOCUS: Record<Place, () => string> = {
 
 async function failed(error: unknown, place: Place) {
   const refusal = refusalFrom(error);
-  if (refusal.kind === "signedOut" || refusal.kind === "accountDeleted") {
+  if (endsSession(refusal)) {
     await signOutFor(refusal);
     return;
   }
@@ -431,6 +511,8 @@ async function failed(error: unknown, place: Place) {
 
 function openPanel(kind: PanelKind, slot: string, opener: string) {
   if (page.busy) return;
+  // A pass only buys; the view offers none of the others, and none opens without the sign-in.
+  if (gate.pass && kind !== "buyLifetime") return;
   closePanel();
   resetForm();
   panel.kind = kind;
@@ -476,30 +558,52 @@ function backFromPanel() {
 // ---------------------------------------------------------------------------
 // Cancel and resume
 
-function openCancelDialog(trigger: HTMLElement) {
+function openCancelDialog() {
   if (page.busy) return;
   const s = t();
-  const date = formatDate(subscription?.renewsAt ?? subscription?.endsAt, lang);
+  openConfirm("cancel", {
+    title: s.cancelDialogTitle,
+    body: s.cancelDialogBody(formatDate(subscription?.renewsAt ?? subscription?.endsAt, lang)),
+    keep: s.keepSubscription,
+    confirm: s.confirmCancel,
+    onConfirm: () => void runCancel(),
+  });
+}
+
+/// Leaving the pass loses the offer with it, so the buyer is asked first.
+function openNotYouDialog() {
+  if (page.busy || !gate.pass) return;
+  const s = t();
+  openConfirm("sign-out", {
+    title: s.notYouDialogTitle,
+    body: s.notYouDialogBody(isolate(gate.pass.email, lang)),
+    keep: s.notYouStay,
+    confirm: s.notYouConfirm,
+    onConfirm: () => void onSignOut(),
+  });
+}
+
+/// A yes-or-no dialog opened by the control `opener`, which takes focus back on "no". "No" has
+/// focus first, and Escape means it.
+function openConfirm(opener: string, text: { title: string; body: string; keep: string; confirm: string; onConfirm: () => void }) {
+  const id = `${opener}-dialog`;
   const dialog = h(
     "dialog",
-    { id: "cancel-dialog", class: "dialog", "aria-labelledby": "cancel-dialog-title", "aria-describedby": "cancel-dialog-body" },
-    h("h2", { id: "cancel-dialog-title" }, s.cancelDialogTitle),
-    h("p", { id: "cancel-dialog-body" }, s.cancelDialogBody(date)),
+    { id, class: "dialog", "aria-labelledby": `${id}-title`, "aria-describedby": `${id}-body` },
+    h("h2", { id: `${id}-title` }, text.title),
+    h("p", { id: `${id}-body` }, text.body),
     h(
       "div",
       { class: "dialog-actions" },
-      h("button", { type: "button", id: "cancel-keep", class: "btn", autofocus: true, onclick: () => dialog.close("keep") }, s.keepSubscription),
-      h("button", { type: "button", id: "cancel-confirm", class: "btn secondary danger-text", onclick: () => dialog.close("confirm") }, s.confirmCancel),
+      h("button", { type: "button", id: `${opener}-keep`, class: "btn", autofocus: true, onclick: () => dialog.close("keep") }, text.keep),
+      h("button", { type: "button", id: `${opener}-confirm`, class: "btn secondary danger-text", onclick: () => dialog.close("confirm") }, text.confirm),
     ),
   );
   dialog.addEventListener("close", () => {
     const confirmed = dialog.returnValue === "confirm";
     dialog.remove();
-    if (confirmed) {
-      void runCancel();
-    } else {
-      trigger.focus();
-    }
+    if (confirmed) text.onConfirm();
+    else focusSelector(`#${opener}`);
   });
   document.getElementById("app")!.append(dialog);
   dialog.showModal();
@@ -560,7 +664,7 @@ async function runAuthenticate() {
   let outcome: { status: string; category?: DeclineCategory } = { status: "pending" };
   if (purchaseId) {
     try {
-      outcome = await finishWebPurchase(session.app, purchaseId);
+      outcome = await finishWebPurchase({ app: session.app, pass: null }, purchaseId);
     } catch (error) {
       await failed(error, "actions");
       return;
@@ -708,7 +812,7 @@ async function loadChargeQuote() {
   } catch (error) {
     if (loadId !== charge.loadId) return;
     const refusal = refusalFrom(error);
-    if (refusal.kind === "signedOut" || refusal.kind === "accountDeleted") {
+    if (endsSession(refusal)) {
       await signOutFor(refusal);
       return;
     }
@@ -899,6 +1003,7 @@ function resetForm() {
     province: "",
     acknowledged: false,
     acknowledgeError: false,
+    offerEnded: false,
   });
 }
 
@@ -990,7 +1095,7 @@ function needsAcknowledgement(): boolean {
 async function onPay() {
   if (page.busy) return;
   const offer = selectedOffer();
-  if (!offer || !gate.session) return;
+  if (!offer || !caller()) return;
   if (needsAcknowledgement()) {
     form.acknowledgeError = true;
     regions.update("acknowledge-region", "pay-region");
@@ -1029,14 +1134,14 @@ function billingCountryOf(token: ConfirmationToken): string | null {
 }
 
 async function purchase(offer: PlanOffer) {
-  const session = gate.session!;
+  const buyer = caller()!;
   const token = await newToken(form.payment!, "card");
   if (!token) return;
   form.billingCountry = token.billingCountry;
   let result;
   try {
     result = await startWebPurchase(
-      session.app,
+      buyer,
       purchaseRequest({
         offer,
         quote: form.quote,
@@ -1081,6 +1186,7 @@ async function purchaseRefused(refusal: Refusal) {
   switch (refusal.kind) {
     case "signedOut":
     case "accountDeleted":
+    case "passInvalid":
       await signOutFor(refusal);
       return;
     case "existingPremium": {
@@ -1121,19 +1227,90 @@ async function purchaseRefused(refusal: Refusal) {
 }
 
 function showQuote(quote: Quote) {
+  const ended = quote.reason === "offer_ended" ? selectedOffer()?.offer : undefined;
+  // The strip, the struck-through price and the badge go with the offer; the quote says why.
+  if (ended && plansAnswer) applyPlans(withoutOffers(plansAnswer, (offer) => offer.grantId === ended.grantId));
   form.quote = quote;
   syncElementsAmount();
   setBusy(null);
   const offer = selectedOffer();
   const total = formatMoney(quote.total, quote.currency, lang);
-  announce(offer && onlyTaxAdded(offer, quote) ? t().quoteTaxAnnouncement(total) : t().quoteAnnouncement(total));
+  const renewal = offer && renewalPrice(offer, quote, t(), lang);
+  announce(
+    quote.reason === "offer_ended"
+      ? t().quoteOfferEndedAnnouncement(total)
+      : offer && onlyTaxAdded(offer, quote)
+        ? t().quoteTaxAnnouncement(total)
+        : renewal
+          ? t().quoteRenewalAnnouncement(total, renewal)
+          : t().quoteAnnouncement(total),
+  );
   focusSelector("#quote-heading");
+}
+
+/// Shows new prices for the purchase on screen without touching the card form, so what was typed
+/// stays; false when more than prices changed and the page has to be drawn again.
+function applyPlans(answer: PlansAnswer): boolean {
+  const next = viewOf(subscription!, answer);
+  const purchase = purchaseIn(next, panel.kind === "buyLifetime" ? panel.slot : null);
+  const inPlace = form.purchase !== null && purchase !== null && onlyPricesDiffer(form.purchase, purchase);
+  plansAnswer = answer;
+  account = next;
+  if (!inPlace) return false;
+  form.purchase = purchase;
+  form.quote = null;
+  syncElementsAmount();
+  regions.update("offer-region", "plan-region", "pay-region");
+  return true;
+}
+
+function offerLeft(offer: Pick<AccountOffer, "expiresAt">): number {
+  return offer.expiresAt - (Date.now() + countdown.offset);
+}
+
+/// Runs while a discount is on show: redraws the boxes each second, and reads the plans again when
+/// one reaches zero. A payment under way is left alone; the server says if its offer has ended.
+function tickCountdown() {
+  const groups = offerGroups(form.purchase?.offers ?? []);
+  if (groups.length === 0) clearInterval(countdown.timer);
+  for (const group of groups) {
+    document.getElementById(`countdown-${group.grantId}`)?.replaceChildren(...countdownBoxes(offerLeft(group)));
+  }
+  if (page.busy || countdown.refreshing || !groups.some((group) => offerLeft(group) <= 0)) return;
+  void refreshAfterOffer();
+}
+
+async function refreshAfterOffer() {
+  const buyer = caller();
+  if (!buyer) return;
+  const who = holder();
+  countdown.refreshing = true;
+  const answer = await plansFor(buyer);
+  countdown.refreshing = false;
+  if (who !== holder() || view.kind !== "ready" || !plansAnswer) return;
+  if ("refusal" in answer && endsSession(answer.refusal)) {
+    if (!page.busy) await signOutFor(answer.refusal);
+    return;
+  }
+  // The buyer pressed pay meanwhile: the next tick after that asks again.
+  if (page.busy) return;
+  // With no answer the ended offers still go, and the server checks the total as always.
+  const plans = withoutOffers("plans" in answer ? answer : plansAnswer, (offer) => offerLeft(offer) <= 0);
+  if (applyPlans(plans)) {
+    form.offerEnded = true;
+    regions.update("offer-region");
+  } else {
+    closePanel();
+    resetForm();
+    render({ focus: "h1" });
+  }
+  announce(t().offerEnded);
 }
 
 /// After the bank's check or a payment still in flight: asks the server where the purchase
 /// stands, a few times while it is still confirming.
 async function settle(purchaseId: string, plan: Plan, options: { authenticationFailed: boolean }) {
-  const session = gate.session!;
+  const buyer = caller()!;
   setBusy("pay", t().checkingPayment);
   const delays = options.authenticationFailed ? [0] : [0, 2000, 3000, 5000];
   let last: "pending" | "failed" | "noAnswer" = "pending";
@@ -1141,7 +1318,7 @@ async function settle(purchaseId: string, plan: Plan, options: { authenticationF
   for (const delay of delays) {
     if (delay) await sleep(delay);
     try {
-      const outcome = await finishWebPurchase(session.app, purchaseId);
+      const outcome = await finishWebPurchase(buyer, purchaseId);
       if (outcome.status === "succeeded") {
         rememberPending(purchaseId, plan);
         await reloadAfter(t().purchasedAnnouncement);
@@ -1152,7 +1329,9 @@ async function settle(purchaseId: string, plan: Plan, options: { authenticationF
       if (outcome.status === "failed") break;
     } catch (error) {
       const refusal = refusalFrom(error);
-      if (refusal.kind === "signedOut" || refusal.kind === "accountDeleted") {
+      if (endsSession(refusal)) {
+        // Whether it was paid is unknown, so the same account is not sold it again after signing in.
+        if (refusal.kind === "passInvalid") rememberPending(purchaseId, plan);
         await signOutFor(refusal);
         return;
       }
@@ -1188,6 +1367,10 @@ async function checkVerifiedAgain() {
 
 async function onSignOut() {
   if (page.busy) return;
+  if (gate.pass) {
+    await endPass(null);
+    return;
+  }
   closePanel();
   resetForm();
   pending = null;
@@ -1284,6 +1467,8 @@ function purchaseErrorText(error: ShownError): string {
       return s.storeActiveError(storeWords(error.platform, s, lang));
     case "purchaseInProgress":
       return s.purchaseInProgress;
+    case "purchaseNotStarted":
+      return s.purchaseNotStarted;
     case "existingPremium":
       return s.existingPremiumChanged;
     case "accountDeleted":
@@ -1351,12 +1536,13 @@ function render(options: { focus?: string } = {}) {
   if (replace.payment) destroyPayment(replace.payment);
   replace.payment = null;
   destroyPurchasePayment();
+  clearInterval(countdown.timer);
   regions.clear();
   regions = new Regions();
   renderShell({
     lang,
     body: body(),
-    busy: view.kind === "loading" || (view.kind === "gate" && gate.phase === "loading"),
+    busy: view.kind === "loading" || (view.kind === "gate" && (gate.phase === "loading" || gate.phase === "opening")),
     // A new tab, so leaving for the terms never loses a card form being filled in.
     footerLink: externalLink(termsHref(lang), t().termsFooterLink, t(), "action-link"),
     onSwitchLanguage: switchLanguage,
@@ -1365,6 +1551,7 @@ function render(options: { focus?: string } = {}) {
   if (view.kind !== "ready") return;
   if (panel.kind === "card") void mountReplaceForm();
   if (selectedOffer() && document.getElementById("payment-host")) void mountCardForm();
+  if (document.getElementById("offer-region") && offerGroups(form.purchase?.offers ?? []).length) countdown.timer = setInterval(tickCountdown, 1000);
 }
 
 function switchLanguage() {
@@ -1385,12 +1572,17 @@ function body(): Node[] {
   const s = t();
   switch (view.kind) {
     case "gate":
-      return [heading(s.accountTitle), h("p", {}, s.accountIntro), h("div", { class: "step" }, ...gateStep(gate, s, () => void gate.start()))];
+      return compact([
+        heading(s.accountTitle),
+        // Nothing asks for a sign-in while the app's offer is being opened.
+        gateNotice(gate, s) ?? (!["opening", "openFailed", "choosing"].includes(gate.phase) && h("p", {}, s.accountIntro)),
+        h("div", { class: "step" }, ...gateStep(gate, s, () => void gate.start())),
+      ]);
     case "loading":
-      return [accountLine(gate.signedIn!, s), heading(s.accountTitle), ...loadingStep(s.loadingAccount)];
+      return [whoLine(), heading(s.accountTitle), ...loadingStep(s.loadingAccount)];
     case "loadFailed":
       return [
-        accountLine(gate.signedIn!, s),
+        whoLine(),
         heading(s.accountTitle),
         notice("danger", s, h("p", {}, view.refusal.kind === "noAnswer" ? s.actionNoAnswer : s.genericBody)),
         h("button", { type: "button", id: "load-retry", class: "btn", onclick: () => void load() }, s.retry),
@@ -1401,14 +1593,20 @@ function body(): Node[] {
   }
 }
 
+/// Whose account this is: the sign-in's, or the one the app's pass is for.
+function whoLine(): Node {
+  return gate.pass ? passLine(gate.pass, t()) : accountLine(gate.signedIn!, t());
+}
+
 function readyView(v: AccountView): Node[] {
   const s = t();
   // Each slot is replaced by the panel it opened; the slots the panel leaves update in place.
   const slot = (id: string, build: () => (Node | null)[], attrs: Record<string, string | undefined> = {}): Node =>
     panel.kind && panel.slot === id ? panelView() : regions.create(`slot-${id}`, build, attrs);
   return compact([
-    accountLine(gate.signedIn!, s),
+    whoLine(),
     heading(s.accountTitle),
+    gateNotice(gate, s),
     statusBlock(v),
     regions.create("actions-error", () => [errorFor("actions")]),
     v.primary && v.primary.kind !== "pay" ? slot("primary", primaryControl) : null,
@@ -1421,7 +1619,7 @@ function readyView(v: AccountView): Node[] {
 
 function signOutRegion(): Node {
   return regions.create("sign-out-region", () => [
-    signOutButton(t(), { busy: page.busy !== null, onSignOut: () => void onSignOut() }),
+    signOutButton(t(), { busy: page.busy !== null, pass: gate.pass !== null, onSignOut: () => (gate.pass ? openNotYouDialog() : void onSignOut()) }),
   ]);
 }
 
@@ -1538,6 +1736,11 @@ function sectionView(section: Section, slot: (id: string, build: () => (Node | n
       return h("div", { class: "block" }, h("h2", {}, s.continueAfterHeading), ...purchaseView(section.purchase));
     case "purchase":
       return h("div", { class: "block" }, ...purchaseView(section.purchase));
+    case "signInToManage":
+      return slot("signInToManage", () => [
+        h("p", {}, s.signInToManage),
+        controlButton({ id: "sign-in-manage", label: s.signIn, onClick: () => void onSignOut() }),
+      ], { class: "block" });
     case "countryUnavailable":
       // In place of every sale: no card form and no pay button.
       return h("div", { class: "block" }, notice("warn", s, h("p", {}, countryNoticeText(section, s, lang))));
@@ -1558,8 +1761,8 @@ function cancelLink(): (Node | null)[] {
         "aria-disabled": busy ? "true" : undefined,
         "aria-busy": mine ? "true" : undefined,
         "aria-describedby": page.error?.place === "actions" ? "actions-error-text" : undefined,
-        onclick: (event: Event) => {
-          if (!busy) openCancelDialog(event.currentTarget as HTMLElement);
+        onclick: () => {
+          if (!busy) openCancelDialog();
         },
       },
       mine ? s.cancellingSubscription : s.cancelButton,
@@ -1806,9 +2009,10 @@ function purchaseView(purchase: Purchase): Node[] {
     form.selected = defaultPlan(purchase.offers);
   }
   return compact([
+    regions.create("offer-region", offerRegion),
     purchase.confirm ? regions.create("acknowledge-region", confirmationView) : null,
     purchase.unknownCountry ? notice("info", s, h("p", {}, s.unknownCountryNote)) : null,
-    planGroup(purchase),
+    regions.create("plan-region", () => [form.purchase ? planGroup(form.purchase) : null]),
     h(
       "div",
       { class: "pay-card" },
@@ -1879,12 +2083,61 @@ function confirmationView(): (Node | null)[] {
   ];
 }
 
+/// The strip above the plans: each discount, and how long is left of it.
+///
+/// The boxes change every second, so they are hidden from screen readers, which read the deadline
+/// itself instead; reaching zero is announced once.
+function offerRegion(): (Node | null)[] {
+  const s = t();
+  const groups = offerGroups(form.purchase?.offers ?? []);
+  if (groups.length === 0) return [form.offerEnded ? notice("info", s, h("p", {}, s.offerEnded)) : null];
+  return groups.map((group) =>
+    h(
+      "div",
+      { class: "offer-strip" },
+      h("h3", { class: "offer-title" }, offerTitle(group, s)),
+      h("p", { class: "sr-only" }, s.offerEndsAt(formatDeadline(group.expiresAt, lang))),
+      h("p", { "aria-hidden": "true" }, s.offerEndsIn),
+      h("div", { id: `countdown-${group.grantId}`, class: "countdown", "aria-hidden": "true" }, ...countdownBoxes(offerLeft(group))),
+    ),
+  );
+}
+
+function countdownBoxes(left: number): Node[] {
+  return countdownUnits(left, t(), lang).map((unit) =>
+    h("span", { class: "countdown-unit" }, h("span", { class: "countdown-value" }, unit.value), h("span", { class: "countdown-label" }, unit.label)),
+  );
+}
+
+/// A plan's price; with a discount the list price struck through, then what is paid now. Each is
+/// named for screen readers, which do not say that a price is struck through.
+function priceView(offer: PlanOffer, s: Strings): (Node | string)[] {
+  const price = offerPrice(offer, s, lang);
+  if (!price) return [priceText(offer, s)];
+  return [
+    h("span", { class: "sr-only" }, `${s.priceBefore} `),
+    h("s", { class: "price-before" }, price.before),
+    " ",
+    h("span", { class: "sr-only" }, `${s.priceNow} `),
+    h("span", { class: "price-now" }, price.now),
+  ];
+}
+
 /// The plans as whole-row radios, or a single line when only one is on offer.
 function planGroup(purchase: Purchase): Node {
   const s = t();
   if (purchase.offers.length === 1) {
     const offer = purchase.offers[0];
-    return h("p", { class: "plan-single" }, h("span", { class: "plan-name" }, `${planName(offer.plan, s)}: `), priceText(offer, s));
+    const renews = offerPrice(offer, s, lang)?.renews;
+    return h(
+      "p",
+      { class: "plan-single" },
+      h("span", { class: "plan-name" }, `${planName(offer.plan, s)}: `),
+      ...priceView(offer, s),
+      offer.offer ? " " : null,
+      offer.offer ? h("span", { class: "badge" }, s.offerBadge(offer.offer.percentOff)) : null,
+      renews ? h("span", { class: "plan-hint block-hint" }, renews) : null,
+    );
   }
   return h(
     "fieldset",
@@ -1896,6 +2149,8 @@ function planGroup(purchase: Purchase): Node {
       input.checked = form.selected === offer.plan;
       input.disabled = page.busy !== null;
       const yearly = offer.interval === "year";
+      const renews = offerPrice(offer, s, lang)?.renews;
+      const badge = offer.offer ? s.offerBadge(offer.offer.percentOff) : yearly && purchase.savedPercent > 0 ? s.savePercent(purchase.savedPercent) : null;
       return h(
         "label",
         { class: "plan", for: id },
@@ -1903,9 +2158,10 @@ function planGroup(purchase: Purchase): Node {
         h(
           "span",
           { class: "plan-text" },
-          h("span", { class: "plan-head" }, h("span", { class: "plan-name" }, planName(offer.plan, s)), yearly && purchase.savedPercent > 0 ? h("span", { class: "badge" }, s.savePercent(purchase.savedPercent)) : null),
-          h("span", { class: "plan-price" }, priceText(offer, s)),
-          yearly ? h("span", { class: "plan-hint" }, s.yearlyPerMonth(formatMoney(Math.round(offer.amount / 12), offer.currency, lang))) : null,
+          h("span", { class: "plan-head" }, h("span", { class: "plan-name" }, planName(offer.plan, s)), badge ? h("span", { class: "badge" }, badge) : null),
+          h("span", { class: "plan-price" }, ...priceView(offer, s)),
+          renews ? h("span", { class: "plan-hint" }, renews) : null,
+          yearly && !offer.offer ? h("span", { class: "plan-hint" }, s.yearlyPerMonth(formatMoney(Math.round(offer.amount / 12), offer.currency, lang))) : null,
           offer.interval === null ? h("span", { class: "plan-hint" }, s.lifetimeHint) : null,
         ),
       );
@@ -1950,7 +2206,7 @@ function payRegion(): (Node | null)[] {
     quote ? quoteView(offer, quote) : null,
     errorFor("pay"),
     // The terms sentence stays inside the note the pay button points at.
-    h("p", { id: "pay-note", class: "pay-note" }, payNote(offer, total, s, lang), termsLine(s, lang)),
+    h("p", { id: "pay-note", class: "pay-note" }, payNote(offer, total, s, lang, quote), termsLine(s, lang)),
     h(
       "button",
       {
@@ -2009,30 +2265,35 @@ function quoteView(offer: PlanOffer, quote: Quote): Node {
   const s = t();
   const money = (cents: number) => formatMoney(cents, quote.currency, lang);
   const taxOnly = onlyTaxAdded(offer, quote);
-  const reason =
-    quote.reason === "card_country"
-      ? s.quoteReasonCardCountry
-      : quote.reason === "tax"
-        ? s.quoteReasonTax
-        : quote.reason === "both"
-          ? s.quoteReasonBoth
-          : s.quoteReasonPriceChanged;
+  const discount = quoteDiscount(quote);
+  const offerEnded = quote.reason === "offer_ended";
+  const renewal = renewalPrice(offer, quote, s, lang);
+  const reason = {
+    card_country: s.quoteReasonCardCountry,
+    tax: s.quoteReasonTax,
+    both: s.quoteReasonBoth,
+    price_changed: s.quoteReasonPriceChanged,
+    offer_ended: s.quoteOfferEnded(money(quote.amount - discount)),
+  }[quote.reason];
   return h(
     "div",
     { id: "quote" },
     notice(
       taxOnly ? "info" : "warn",
       s,
-      h("h3", { id: "quote-heading", tabindex: -1 }, taxOnly ? s.quoteTaxHeading(money(quote.total)) : s.quoteHeading),
-      taxOnly ? null : h("p", {}, reason),
+      h("h3", { id: "quote-heading", tabindex: -1 }, taxOnly ? s.quoteTaxHeading(money(quote.total)) : offerEnded ? s.quoteOfferEndedHeading : s.quoteHeading),
+      taxOnly ? null : h("p", {}, reason ?? s.quoteReasonPriceChanged),
       h(
         "ul",
         { class: "plain breakdown" },
         h("li", {}, `${s.quotePrice}: `, money(quote.amount)),
+        discount > 0 ? h("li", {}, `${s.quoteDiscount}: `, money(discount)) : null,
         h("li", {}, `${s.quoteTax}: `, money(quote.tax)),
         h("li", { class: "strong" }, `${s.quoteTotal}: `, money(quote.total)),
+        // Today's total can stay the same while this changes, so the buyer sees and accepts both.
+        renewal ? h("li", { class: "strong" }, `${s.quoteRenewal}: `, renewal) : null,
       ),
-      h("p", {}, taxOnly ? s.quoteTaxBody : s.quoteNothingCharged),
+      h("p", {}, taxOnly ? s.quoteTaxBody : renewal ? s.quoteReviewBoth : s.quoteNothingCharged),
     ),
   );
 }
@@ -2040,4 +2301,16 @@ function quoteView(offer: PlanOffer, quote: Quote): Node {
 /// Entry point the router calls once.
 export function mount(): void {
   void gate.start();
+  // A link from the app opened in this same tab changes only the fragment, with no page load.
+  window.addEventListener("hashchange", () => {
+    if (!location.hash.startsWith("#h=")) return;
+    if (page.busy) {
+      // A payment is running: the code only leaves the address.
+      takeHandoffCode();
+      return;
+    }
+    closePanel();
+    resetForm();
+    void gate.start();
+  });
 }

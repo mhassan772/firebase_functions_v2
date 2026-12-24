@@ -9,7 +9,7 @@ import { SubscriptionError } from "../subscriptions/errors";
  * and the live account is reached only through `liveStripeGateway`. Methods mirror stripe-node
  * one to one, with Stripe's own parameter and object types, so a caller reads the facts file
  * (`docs/ai/research/26-11-14/stripe-web-purchase-api-facts.md` in Mantooq_Mobile) and not this
- * wrapper. Every create call takes the idempotency key its caller derives from the purchase.
+ * wrapper. Every create call for a purchase takes the idempotency key its caller derives from it.
  */
 export interface StripeGateway {
   /** True for a live key. Decides the web slot and refuses events from the other mode. */
@@ -55,6 +55,10 @@ export interface StripeGateway {
   createSetupIntent(params: Stripe.SetupIntentCreateParams, idempotencyKey: string): Promise<Stripe.SetupIntent>;
   retrieveSetupIntent(id: string, expand?: string[]): Promise<Stripe.SetupIntent>;
   retrievePaymentMethod(id: string): Promise<Stripe.PaymentMethod>;
+
+  retrieveCoupon(id: string): Promise<Stripe.Coupon>;
+  /** The caller names the id, which already makes a repeated create fail rather than add a second. */
+  createCoupon(params: Stripe.CouponCreateParams & { id: string }): Promise<Stripe.Coupon>;
 
   /** Active prices holding these lookup keys. */
   listPricesByLookupKeys(lookupKeys: string[]): Promise<Stripe.Price[]>;
@@ -117,6 +121,8 @@ export function liveStripeGateway(secretKey: string): StripeGateway {
     createSetupIntent: (params, key) => stripe.setupIntents.create(params, withKey(key)),
     retrieveSetupIntent: (id, expand) => stripe.setupIntents.retrieve(id, expand ? { expand } : {}),
     retrievePaymentMethod: (id) => stripe.paymentMethods.retrieve(id),
+    retrieveCoupon: (id) => stripe.coupons.retrieve(id),
+    createCoupon: (params) => stripe.coupons.create(params),
     async listPricesByLookupKeys(lookupKeys) {
       if (lookupKeys.length === 0) return [];
       return (await stripe.prices.list({ lookup_keys: lookupKeys, active: true, limit: 100 })).data;

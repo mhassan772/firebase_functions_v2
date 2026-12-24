@@ -279,6 +279,11 @@ describe("the terms", () => {
     expect(STRINGS.en.termsClauses[6].body).toContain("up to 99 years from the date of purchase");
   });
 
+  it("names the address the account emails take replies at", () => {
+    const constants = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), "../../src/config/constants.ts"), "utf8");
+    expect(constants.match(/AUTH_EMAIL_REPLY_TO_ADDRESS\s*=\s*"([^"]+)"/)?.[1]).toBe(TERMS_CONTACT);
+  });
+
   it("dates the last update through the page's date format", () => {
     expect(STRINGS.en.termsUpdated(formatDate(TERMS_UPDATED, "en")!)).toBe("Last updated: November 16, 2026");
     expect(STRINGS.ar.termsUpdated(formatDate(TERMS_UPDATED, "ar")!)).toBe(`آخر تحديث: ${iso("١٦ نوفمبر ٢٠٢٦")}`);
@@ -427,7 +432,7 @@ describe("requests leave optional keys out", () => {
 
   it("a purchase sends the token it is given and the plan's price, and no province or acknowledgement until there is one", () => {
     const request = purchaseRequest({ offer: YEARLY, quote: null, freshTokenId: "ctoken_new", province: null, lang: "en" });
-    expect(request).toEqual({ plan: "web_yearly", confirmationToken: "ctoken_new", acceptedTotal: 4999, lang: "en" });
+    expect(request).toEqual({ plan: "web_yearly", confirmationToken: "ctoken_new", acceptedTotal: 4999, acceptedListAmount: 4999, lang: "en" });
     noUndefined(request);
     const empty = purchaseRequest({ offer: YEARLY, quote: null, freshTokenId: "ctoken_x", province: "", lang: "ar", acknowledged: false });
     expect(Object.keys(empty)).not.toContain("billingState");

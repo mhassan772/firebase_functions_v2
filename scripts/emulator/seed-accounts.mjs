@@ -1,37 +1,29 @@
 /**
- * Wipes the LOCAL accounts-page test stack (firebase.accounts-test.json) and seeds the accounts
- * for trying /delete, /subscribe and /manage. Run through `npm run emulators:accounts`, or on its own with
- * `npm run emulators:accounts:seed` while that stack is running.
+ * Wipes the LOCAL accounts-page test stack (firebase.accounts-test.json) and seeds the accounts and
+ * campaigns for trying /delete, /subscribe and /manage. Run through `npm run emulators:accounts`, or
+ * on its own with `npm run emulators:accounts:seed` while that stack is running. Needs `lib/`, which
+ * the first of these builds.
  *
  * Only the `demo-mantooq` project and the stack's own ports are ever used. A demo project id
  * cannot reach a real Firebase project, and the first request is an emulator-only wipe that
  * fails when no emulator is answering, so nothing is written anywhere else.
  */
 import { createHash } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { initializeApp } from 'firebase-admin/app'
 import { getAuth } from 'firebase-admin/auth'
 import { getFirestore, Timestamp } from 'firebase-admin/firestore'
 import { getStorage } from 'firebase-admin/storage'
+import { ACCOUNTS, CAMPAIGNS, PROJECT_ID, TEST_PASSWORD } from './accounts.mjs'
 
-const PROJECT_ID = 'demo-mantooq'
+// The build's own writer, so a seeded campaign has exactly the shape a published one has.
+const { writeRevision } = createRequire(import.meta.url)('../../lib/services/inAppCampaigns/store.js')
+
 const FIRESTORE_HOST = '127.0.0.1:8089'
 const AUTH_HOST = '127.0.0.1:9096'
 const STORAGE_HOST = '127.0.0.1:9196'
 // The bucket the backend's purge deletes uploads from (STORAGE_BUCKET in src/config/constants.ts).
 const STORAGE_BUCKET = 'mantooq-images-p'
-
-// Test-only password, shared by every seeded account. It exists only in the local Auth emulator.
-export const TEST_PASSWORD = 'mantooq-accounts-test'
-
-// Uids shaped like real ones (letters and digits, 20 to 40 long): the purge refuses any other shape.
-export const ACCOUNTS = {
-  plain: { uid: 'AccountsTestPlainUser00000001', email: 'plain@example.com', displayName: 'Plain tester' },
-  apple: { uid: 'AccountsTestAppleRenewing0001', email: 'apple-renewing@example.com', displayName: 'Apple subscriber' },
-  data: { uid: 'AccountsTestWithData000000001', email: 'with-data@example.com', displayName: 'Tester with data' },
-  // Known countries for the price tiers on /subscribe (see WEB_PRICING below).
-  lowTier: { uid: 'AccountsTestKnownSaudi000001', email: 'sa-buyer@example.com', displayName: 'Saudi buyer' },
-  reducedTier: { uid: 'AccountsTestKnownEmirati0001', email: 'ae-buyer@example.com', displayName: 'Emirati buyer' },
-}
 
 /**
  * `web_pricing/config` for buying with Stripe's sandbox. Every seeded account is a tester, since a
@@ -145,6 +137,65 @@ async function seedKnownCountry(db, uid, country, now) {
   })
 }
 
+/** Two live campaigns, each with the draft it would have been published from, so the portal opens them. */
+async function seedCampaigns(db, now) {
+  const day = 24 * 60 * 60 * 1000
+  const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
+  const deadlineMs = Math.floor(now.toMillis() / 1000) * 1000 + 10 * day
+  const common = {
+    start: iso(now.toMillis() - day),
+    end: iso(deadlineMs),
+    looks: [
+      { type: 'popup', max: 1, wait_hours: 0 },
+      { type: 'banner', return_days: 0 },
+    ],
+    buttons: [
+      { label: { ar: 'احصل على العرض', en: 'Get the offer' }, action: { type: 'web_offer' } },
+      { label: { ar: 'ليس الآن', en: 'Not now' }, action: { type: 'close' } },
+    ],
+    web_offer: { places: ['direct', 'us_app_store'], otherwise: 'no_button' },
+  }
+  const campaigns = [
+    {
+      id: CAMPAIGNS.offer,
+      name: 'Seeded: 40% off the first year',
+      offer: { percentOff: 40, plans: ['yearly'], deadline: Timestamp.fromMillis(deadlineMs) },
+      campaign: {
+        ...common,
+        priority: 60,
+        audience: { sub: 'free', min_hours: 20 },
+        text: {
+          ar: { title: 'خصم ٤٠٪ على سنتك الأولى', body: 'استمعت معنا إلى أكثر من ٢٠ ساعة. اشترك في بريميوم سنويًا بخصم ٤٠٪.', banner: 'خصم ٤٠٪ على سنتك الأولى في بريميوم' },
+          en: { title: '40% off your first year', body: 'You have listened for over 20 hours. Get Premium yearly at 40% off.', banner: '40% off your first year of Premium' },
+        },
+      },
+    },
+    {
+      id: CAMPAIGNS.link,
+      name: 'Seeded: Premium on the web, no discount',
+      offer: null,
+      campaign: {
+        ...common,
+        priority: 50,
+        audience: { sub: 'free' },
+        text: {
+          ar: { title: 'اشترك في بريميوم', body: 'استمع بلا حدود، واشترك مباشرة من الموقع.', banner: 'اشترك في بريميوم من الموقع' },
+          en: { title: 'Get Premium', body: 'Listen without limits. Subscribe on the website.', banner: 'Get Premium on the website' },
+        },
+      },
+    },
+  ]
+  for (const { id, name, offer, campaign } of campaigns) {
+    await db.doc(`inapp_campaign_drafts/${id}`).set({
+      name,
+      campaign: { ...campaign, image: null },
+      offer: offer && { percent_off: offer.percentOff, plans: offer.plans, deadline: iso(deadlineMs) },
+    })
+    const by = { uid: ACCOUNTS.portalAdmin.uid, email: ACCOUNTS.portalAdmin.email }
+    await writeRevision(db, { name, campaign: { id, v: 1, ...campaign }, offer, sourceId: id, testers: null, by }, now.toMillis())
+  }
+}
+
 async function seed() {
   // Only after the wipe has proven the emulators are the ones answering.
   initializeApp({ projectId: PROJECT_ID, storageBucket: STORAGE_BUCKET })
@@ -168,6 +219,22 @@ async function seed() {
   await seedKnownCountry(db, ACCOUNTS.lowTier.uid, 'SA', now)
   await seedKnownCountry(db, ACCOUNTS.reducedTier.uid, 'AE', now)
   await db.doc('web_pricing/config').set(WEB_PRICING)
+  await db.doc(`listener_totals/${ACCOUNTS.listener.uid}`).set({
+    user_guid: ACCOUNTS.listener.uid,
+    bookSeconds: 25 * 3600,
+    podcastSeconds: 0,
+    totalSeconds: 25 * 3600,
+    lastListenAt: now,
+    isListener: true,
+  })
+  await db.doc(`users_adminv2/${ACCOUNTS.portalAdmin.uid}`).set({
+    role: 'admin',
+    active: true,
+    email: ACCOUNTS.portalAdmin.email,
+    name: ACCOUNTS.portalAdmin.displayName,
+    createdAt: now,
+  })
+  await seedCampaigns(db, now)
 }
 
 await wipe()
@@ -178,3 +245,4 @@ console.log(
       .map((account) => account.email)
       .join(', '),
 )
+console.log(`Seeded live campaigns: ${CAMPAIGNS.offer} (40% off yearly), ${CAMPAIGNS.link} (no discount).`)

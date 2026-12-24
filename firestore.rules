@@ -677,6 +677,31 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // In-app campaigns. The portal edits a draft; adminInAppCampaigns validates it and writes the
+    // published copy, which is the only one the server acts on, so no client may write that.
+    match /inapp_campaign_drafts/{id} {
+      allow read, write: if isPortalAdmin();
+    }
+
+    match /inapp_campaigns/{id} {
+      allow read: if isPortalAdmin();
+      allow write: if false;
+    }
+
+    // Discounts given to accounts, and the hashed one-time codes and checkout passes of the web
+    // offer handoff: server only.
+    match /web_offer_grants/{id} {
+      allow read, write: if false;
+    }
+
+    match /web_handoff_codes/{id} {
+      allow read, write: if false;
+    }
+
+    match /web_checkout_passes/{id} {
+      allow read, write: if false;
+    }
+
 		
     // DONATION PAGE (mantooq-donation). Cloud Functions and scripts use the
     // Admin SDK and bypass these rules.

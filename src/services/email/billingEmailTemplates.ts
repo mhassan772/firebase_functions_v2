@@ -25,6 +25,8 @@ export interface BillingContent {
   plan?: string;
   /** Integer cents. */
   amount?: number;
+  /** What a campaign offer took off the first payment, a positive number. */
+  discount?: number;
   /** The credit for unused time (a plan switch, an upgrade to lifetime), a positive number. */
   credit?: number;
   /** An upgrade to lifetime: `web_monthly` or `web_yearly`, the plan credited and stopped. */
@@ -88,7 +90,7 @@ interface Copy {
   planName: Record<string, string>;
   /** "your monthly subscription" and the like. */
   subscriptionOf: Record<string, string>;
-  labels: { plan: string; price: string; tax: string; total: string; renews: string; paid: string };
+  labels: { plan: string; price: string; discount: string; tax: string; total: string; renews: string; renewal: string; renewalTaxed: string; paid: string };
   manageButton: string;
   termsLabel: string;
   replaceCardButton: string;
@@ -124,7 +126,7 @@ const COPY: Record<BillingLang, Copy> = {
     greeting: "السلام عليكم،",
     planName: { web_monthly: "شهري", web_yearly: "سنوي", web_lifetime: "مدى الحياة" },
     subscriptionOf: { web_monthly: "اشتراكك الشهري", web_yearly: "اشتراكك السنوي" },
-    labels: { plan: "الخطة:", price: "السعر:", tax: "الضريبة:", total: "الإجمالي:", renews: "التجديد القادم:", paid: "المبلغ المدفوع:" },
+    labels: { plan: "الخطة:", price: "السعر:", discount: "الخصم:", tax: "الضريبة:", total: "الإجمالي:", renews: "التجديد القادم:", renewal: "مبلغ التجديد:", renewalTaxed: "مبلغ التجديد قبل الضريبة:", paid: "المبلغ المدفوع:" },
     manageButton: "إدارة اشتراكك",
     termsLabel: "شروط الاشتراك",
     replaceCardButton: "غيّر البطاقة",
@@ -201,7 +203,7 @@ const COPY: Record<BillingLang, Copy> = {
     greeting: "Assalamu alaikum,",
     planName: { web_monthly: "Monthly", web_yearly: "Yearly", web_lifetime: "Lifetime" },
     subscriptionOf: { web_monthly: "Your monthly subscription", web_yearly: "Your yearly subscription" },
-    labels: { plan: "Plan:", price: "Price:", tax: "Tax:", total: "Total:", renews: "Next renewal:", paid: "Amount paid:" },
+    labels: { plan: "Plan:", price: "Price:", discount: "Discount:", tax: "Tax:", total: "Total:", renews: "Next renewal:", renewal: "Renewal amount:", renewalTaxed: "Renewal amount before tax:", paid: "Amount paid:" },
     manageButton: "Manage your subscription",
     termsLabel: "Subscription terms",
     replaceCardButton: "Replace card",
@@ -301,6 +303,8 @@ function body(kind: BillingKind, lang: BillingLang, content: BillingContent): Bo
       const k = t.kinds.purchase_confirmed;
       const lifetime = plan === "web_lifetime";
       const details = [`${t.labels.plan} ${planName}`, `${t.labels.price} ${money(content.amount, "amount")}`];
+      // Like a credit, under a label that says it is taken off, so with no minus sign.
+      if (content.discount) details.push(`${t.labels.discount} ${money(content.discount, "discount")}`);
       // An upgrade from a subscription: its credit, under a label that says it is taken off, so
       // with no minus sign, and the plan stopped.
       const upgrade = lifetime && content.creditedPlan ? need(k.stopped[content.creditedPlan], "creditedPlan") : null;
@@ -310,6 +314,10 @@ function body(kind: BillingKind, lang: BillingLang, content: BillingContent): Bo
       if (content.tax) details.push(`${t.labels.tax} ${money(content.tax, "tax")}`);
       details.push(`${t.labels.total} ${money(content.total, "total")}`);
       if (!lifetime) details.push(`${t.labels.renews} ${date(content.renewsAt, "renewsAt")}`);
+      // The total above is discounted once; the renewal is at the list price.
+      if (!lifetime && content.discount) {
+        details.push(`${content.tax ? t.labels.renewalTaxed : t.labels.renewal} ${money(content.amount, "amount")}`);
+      }
       return {
         subject: k.subject,
         paragraphs: lifetime

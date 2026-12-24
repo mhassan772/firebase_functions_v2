@@ -154,5 +154,10 @@ function clearPendingUpdate(mounted: MountedPayment): void {
 /// Removes the element and anything still waiting on it.
 export function destroyPayment(mounted: MountedPayment): void {
   clearPendingUpdate(mounted);
-  mounted.element.destroy();
+  try {
+    mounted.element.destroy();
+  } catch {
+    // Stripe destroys an element whose form failed to load, and throws on a second time. Left to
+    // escape, that would stop the page from leaving the form: signing out, or switching language.
+  }
 }

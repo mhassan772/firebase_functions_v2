@@ -242,6 +242,15 @@ label {
   cursor: pointer;
 }
 
+/* A button naming an account: a long address wraps inside it. */
+.btn.choice {
+  text-align: center;
+}
+
+.btn.choice > span {
+  min-width: 0;
+}
+
 .btn.secondary {
   background: transparent;
   color: var(--deep);
@@ -655,6 +664,70 @@ a.terms-link {
   border: 1.5px solid var(--line);
   border-radius: 14px;
   padding: 12px 14px;
+}
+
+/* The list price a discount replaces, beside the price paid now. */
+.price-before {
+  color: var(--muted);
+}
+
+.price-now {
+  font-weight: 700;
+}
+
+.block-hint {
+  display: block;
+}
+
+/* An account's own discount and the time left of it. */
+.offer-strip {
+  margin: 0 0 16px;
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--mint);
+  text-align: center;
+}
+
+.offer-strip p {
+  margin: 0 0 6px;
+}
+
+.offer-title {
+  margin: 0 0 4px;
+  color: var(--deep);
+}
+
+.countdown {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
+.countdown-unit {
+  flex: 0 1 64px;
+  min-width: 0;
+  padding: 4px 2px 6px;
+  border-radius: 10px;
+  background: var(--card);
+}
+
+.countdown-value,
+.countdown-label {
+  display: block;
+}
+
+.countdown-value {
+  color: var(--deep);
+  font-size: 1.35rem;
+  font-weight: 700;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+
+.countdown-label {
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.5;
 }
 
 .plan-hint {

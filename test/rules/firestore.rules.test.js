@@ -253,6 +253,52 @@ describe("admin-only data", () => {
     }
   });
 
+  test("in-app campaign drafts: portal admins read and write, nobody else", async () => {
+    const draft = "inapp_campaign_drafts/c_abcd1234";
+    await assertSucceeds(setDoc(doc(asUser("admin-1"), draft), { name: "عرض" }));
+    await assertSucceeds(updateDoc(doc(asUser("admin-1"), draft), { name: "عرض آخر" }));
+    await assertSucceeds(getDoc(doc(asUser("admin-1"), draft)));
+    await assertSucceeds(getDocs(collection(asUser("admin-1"), "inapp_campaign_drafts")));
+    for (const db of [asUser("dev-1"), asUser("user-1"), asGuest()]) {
+      await assertFails(getDoc(doc(db, draft)));
+      await assertFails(getDocs(collection(db, "inapp_campaign_drafts")));
+      await assertFails(setDoc(doc(db, draft), { name: "x" }));
+      await assertFails(deleteDoc(doc(db, draft)));
+    }
+    await assertSucceeds(deleteDoc(doc(asUser("admin-1"), draft)));
+  });
+
+  test("published in-app campaigns: portal admins read, no client writes", async () => {
+    const path = "inapp_campaigns/c_abcd1234";
+    await env.withSecurityRulesDisabled((context) => setDoc(doc(context.firestore(), path), { status: "live" }));
+    await assertSucceeds(getDoc(doc(asUser("admin-1"), path)));
+    await assertSucceeds(getDocs(collection(asUser("admin-1"), "inapp_campaigns")));
+    for (const db of [asUser("dev-1"), asUser("user-1"), asGuest()]) {
+      await assertFails(getDoc(doc(db, path)));
+      await assertFails(getDocs(collection(db, "inapp_campaigns")));
+    }
+    for (const db of [asUser("admin-1"), asUser("user-1"), asGuest()]) {
+      await assertFails(setDoc(doc(db, path), { status: "live" }));
+      await assertFails(setDoc(doc(db, "inapp_campaigns/c_new"), { status: "live" }));
+      await assertFails(updateDoc(doc(db, path), { status: "paused" }));
+      await assertFails(deleteDoc(doc(db, path)));
+    }
+  });
+
+  test("web offer grants, handoff codes and checkout passes: no client at all", async () => {
+    for (const path of ["web_offer_grants/c_abcd1234_user-1", "web_handoff_codes/hash", "web_checkout_passes/hash"]) {
+      await env.withSecurityRulesDisabled((context) => setDoc(doc(context.firestore(), path), { uid: "user-1" }));
+      const name = path.split("/")[0];
+      for (const db of [asUser("user-1"), asUser("admin-1"), asGuest()]) {
+        await assertFails(getDoc(doc(db, path)));
+        await assertFails(getDocs(query(collection(db, name), where("uid", "==", "user-1"))));
+        await assertFails(setDoc(doc(db, path), { uid: "user-1" }));
+        await assertFails(updateDoc(doc(db, path), { usedAt: null }));
+        await assertFails(deleteDoc(doc(db, path)));
+      }
+    }
+  });
+
   test("users_adminv2: nobody writes a role from the client", async () => {
     await assertFails(setDoc(doc(asUser("user-1"), "users_adminv2/user-1"), { role: "admin" }));
     await assertFails(setDoc(doc(asUser("admin-1"), "users_adminv2/user-1"), { role: "admin" }));

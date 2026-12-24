@@ -11,7 +11,8 @@
  * only read. Tax stays off except with the argument `tax`, which switches `taxEnabled` on in the
  * emulator's config for its own scenarios (the sandbox's Stripe Tax has one registration, Canada
  * GST/HST) and off again after. With the argument `switch`, only the monthly-to-yearly scenarios
- * run, each on its own test clock.
+ * run, each on its own test clock. With `offer`, a campaign's checkout link and discount are taken
+ * through every plan; its coupons (`mq_once_<cents>`) stay in the sandbox, as they do when live.
  *
  * Refuses any key that is not a sandbox secret key (sk_test_) and never prints a key or a
  * client secret.
@@ -49,14 +50,18 @@ const { stateDocumentId, SUBSCRIPTION_MASTER_COLLECTION, SUBSCRIPTION_STATE_COLL
 const { runFeedPhase, stripeEventsPhase } = require('../../lib/handlers/subscriptionReconcileHandlers');
 const { handleStartWebPurchase, handleFinishWebPurchase, handleGetWebPlans } = require('../../lib/handlers/webPurchaseHandlers');
 const { handleGetWebSubscription, handleManageWebSubscription } = require('../../lib/handlers/webManageHandlers');
+const { handleExchangeWebHandoff, handleStartWebHandoff } = require('../../lib/handlers/webHandoffHandlers');
+const { publishedCampaignRef, writeRevision } = require('../../lib/services/inAppCampaigns');
+const { grantRef } = require('../../lib/services/webOffers');
+const { isPremiumAccount } = require('../../lib/services/urlGrantsLedger');
 const { reasonOf } = require('../../lib/utils/callableAuth');
 const { billingNotifier, WEB_EMAIL_OUTBOX_COLLECTION } = require('../../lib/services/webSubscriptions/billingEmails');
 
 const stripe = new Stripe(key);
 const gateway = liveStripeGateway(key);
 /**
- * `switch`, `lifetime` and `tax` run only the plan switch, the lifetime upgrade or the tax
- * scenarios (any of them may be given), whose Stripe objects all live on test clocks; no argument
+ * `switch`, `lifetime`, `offer` and `tax` run only the plan switch, the lifetime upgrade, the
+ * campaign discount or the tax scenarios (any of them may be given), whose Stripe objects all live on test clocks; no argument
  * runs everything.
  */
 const ONLY = process.argv.slice(2);
@@ -93,6 +98,7 @@ function newUid(label) {
 let clockNow;
 const deps = {
   firestore: db,
+  auth: admin.auth(),
   gateway,
   publishableKey: process.env.STRIPE_WEB_PUBLISHABLE_KEY?.trim(),
   storeCountry: firestoreStoreCountry(() => db),
@@ -115,9 +121,12 @@ async function token(cardToken, { setupFutureUsage = 'off_session', billingCount
   return created.id;
 }
 
-async function start(uid, plan, cardToken, acceptedTotal, { address, billingState } = {}) {
+const LIST_AMOUNTS = { web_monthly: 499, web_yearly: 4999, web_lifetime: 14999 };
+
+/** `list` is the list price the page showed, the standard tier's unless given. */
+async function start(uid, plan, cardToken, acceptedTotal, { address, billingState, list = LIST_AMOUNTS[plan] } = {}) {
   const confirmationToken = await token(cardToken, { setupFutureUsage: plan === 'web_lifetime' ? null : 'off_session', address });
-  const answer = await handleStartWebPurchase({ plan, confirmationToken, acceptedTotal, lang: 'en', ...(billingState ? { billingState } : {}) }, caller(uid), deps);
+  const answer = await handleStartWebPurchase({ plan, confirmationToken, acceptedTotal, acceptedListAmount: list, lang: 'en', ...(billingState ? { billingState } : {}) }, caller(uid), deps);
   return { answer, confirmationToken };
 }
 
@@ -211,7 +220,7 @@ try {
 
     // 2. A low-tier account paying with a US card.
     const lowToken = await token('tok_us');
-    const lowRequest = { plan: 'web_yearly', confirmationToken: lowToken, acceptedTotal: 1999, lang: 'ar' };
+    const lowRequest = { plan: 'web_yearly', confirmationToken: lowToken, acceptedTotal: 1999, acceptedListAmount: 1999, lang: 'ar' };
     const lowPlans = await handleGetWebPlans({}, caller(LOW), deps);
     const reprice = await handleStartWebPurchase(lowRequest, caller(LOW), deps);
     const lowMapping = await mappingOf(LOW);
@@ -220,11 +229,11 @@ try {
       lowPlans.tier === 'low' && reprice.status === 'reprice' && reprice.quote.total === 4999 && reprice.quote.reason === 'card_country' &&
         lowMapping === undefined && lowLedger.empty,
       `plans tier ${lowPlans.tier} yearly ${lowPlans.plans.find((row) => row.plan === 'web_yearly')?.amount}; quote ${JSON.stringify(reprice.quote)}; customer mapping ${lowMapping ? 'exists' : 'none'}; ledger ${lowLedger.size}`);
-    const accepted = await handleStartWebPurchase({ ...lowRequest, acceptedTotal: 4999 }, caller(LOW), deps);
+    const accepted = await handleStartWebPurchase({ ...lowRequest, acceptedTotal: 4999, acceptedListAmount: 4999 }, caller(LOW), deps);
     const lowEntry = await ledgerOf(accepted.purchaseId);
     check('low tier + US card accepted: charged the standard price', accepted.status === 'succeeded' && lowEntry.total === 4999 && lowEntry.tierShown === 'low' && lowEntry.tierCharged === 'standard',
       `ledger ${lowEntry.status} ${lowEntry.lookupKey} ${lowEntry.total}, card ${lowEntry.cardCountry}, known ${lowEntry.knownCountry}`);
-    const retry = await handleStartWebPurchase({ ...lowRequest, acceptedTotal: 4999 }, caller(LOW), deps);
+    const retry = await handleStartWebPurchase({ ...lowRequest, acceptedTotal: 4999, acceptedListAmount: 4999 }, caller(LOW), deps);
     const lowSubs = await gateway.listSubscriptions(lowEntry.stripe.customerId);
     check('a retried call with the same token: same purchase, one subscription, one paid invoice',
       retry.status === 'succeeded' && retry.purchaseId === accepted.purchaseId && lowSubs.length === 1,
@@ -285,7 +294,7 @@ try {
     check('resume: active and renewing again', resumedSlot.status === 'active' && resumedSlot.autoRenewing === true, `slot ${resumedSlot.status}`);
 
     // 6. A card from a dearer tier moves the renewal price.
-    const { answer: reduced } = await start(CARD, 'web_monthly', 'tok_ae', 399);
+    const { answer: reduced } = await start(CARD, 'web_monthly', 'tok_ae', 399, { list: 399 });
     const reducedEntry = await ledgerOf(reduced.purchaseId);
     const usSetup = await token('tok_us');
     const cardQuote = await handleManageWebSubscription({ action: 'replace_card', confirmationToken: usSetup }, caller(CARD), deps);
@@ -394,8 +403,8 @@ try {
     // Two purchases started together for one account: the lock lets one through.
     const [monthlyToken, yearlyToken] = await Promise.all([token('tok_us'), token('tok_us')]);
     const together = await Promise.allSettled([
-      handleStartWebPurchase({ plan: 'web_monthly', confirmationToken: monthlyToken, acceptedTotal: 499 }, caller(CONCURRENT), deps),
-      handleStartWebPurchase({ plan: 'web_yearly', confirmationToken: yearlyToken, acceptedTotal: 4999 }, caller(CONCURRENT), deps),
+      handleStartWebPurchase({ plan: 'web_monthly', confirmationToken: monthlyToken, acceptedTotal: 499, acceptedListAmount: 499 }, caller(CONCURRENT), deps),
+      handleStartWebPurchase({ plan: 'web_yearly', confirmationToken: yearlyToken, acceptedTotal: 4999, acceptedListAmount: 4999 }, caller(CONCURRENT), deps),
     ]);
     const outcomes = together.map((row) => (row.status === 'fulfilled' ? row.value.status : `${row.reason.code}/${reasonOf(row.reason)}`));
     const concurrentCustomer = (await mappingOf(CONCURRENT)).testCustomerId;
@@ -442,6 +451,157 @@ try {
   const switchAs = (uid, quote, attemptId = crypto.randomUUID()) =>
     manageAs(uid, { action: 'switch_yearly', acceptedTotal: quote.total, attemptId, lang: 'en' });
   const DAY = 86400;
+
+  if (RUN('offer')) {
+    // 9b. A campaign's link and discount, bought with the checkout pass alone: no session.
+    if (!process.env.FIREBASE_AUTH_EMULATOR_HOST) throw new Error('offer mode needs the Auth emulator');
+    const nobody = { rawRequest: { ip: '198.51.100.21' } };
+    const handoffDeps = { ...deps, isPremium: isPremiumAccount, listenedSeconds: async () => 0, accountsOrigin: 'http://localhost:5173' };
+    const customerEmail = (uid) => `${uid.toLowerCase()}@record.example.invalid`;
+
+    /** Publishes a campaign, taps it and exchanges the link, as the app and the page do. */
+    const passFor = async (uid, label, percentOff, plans) => {
+      const campaignId = `c_e2e_${run}_${label}`;
+      const now = Date.now();
+      await writeRevision(db, {
+        name: label,
+        campaign: {
+          id: campaignId, v: 1, priority: 50, end: new Date(now + 90 * DAY * 1000).toISOString(), audience: { sub: 'free' },
+          text: { ar: { title: 'عرض', body: 'عرض', banner: 'عرض' } }, looks: [{ type: 'banner', return_days: 0 }],
+          buttons: [{ label: { ar: 'العرض' }, action: { type: 'web_offer' } }], web_offer: { places: ['direct'], otherwise: 'no_button' },
+        },
+        offer: percentOff ? { percentOff, plans, deadline: Timestamp.fromMillis(now + 90 * DAY * 1000) } : null,
+        sourceId: campaignId, testers: null, by: { uid: 'e2e', email: null },
+      }, now);
+      await admin.auth().createUser({ uid, email: customerEmail(uid), emailVerified: true });
+      await db.collection('web_pricing').doc('config').update({ testers: FieldValue.arrayUnion(uid) });
+      const { url } = await handleStartWebHandoff({ campaignId }, caller(uid), { ...handoffDeps, now: deps.now });
+      const { pass } = await handleExchangeWebHandoff({ code: new URL(url).hash.slice('#h='.length) }, nobody, { ...handoffDeps, now: deps.now });
+      return { campaignId, pass };
+    };
+    const buyWithPass = async (pass, plan, acceptedTotal, address = { country: 'US' }, { list = LIST_AMOUNTS[plan], using = deps } = {}) => handleStartWebPurchase(
+      { plan, confirmationToken: await token('tok_us', { setupFutureUsage: plan === 'web_lifetime' ? null : 'off_session', address }), acceptedTotal, acceptedListAmount: list, lang: 'en', pass }, nobody, using);
+    const discountOf = (invoice) => (invoice.total_discount_amounts ?? []).reduce((sum, row) => sum + row.amount, 0);
+    const taxTotal = (invoice) => (invoice.total_taxes ?? []).reduce((sum, row) => sum + row.amount, 0);
+
+    /** Everything that must agree once `answer` was charged `expected`. */
+    const checkPaid = async (name, uid, campaignId, answer, { amount, discount, tax, percentOff }) => {
+      const total = amount - discount + tax;
+      const entry = answer.purchaseId ? await ledgerOf(answer.purchaseId) : undefined;
+      const invoice = entry?.stripe.invoiceId ? await stripe.invoices.retrieve(entry.stripe.invoiceId) : undefined;
+      const charge = entry?.stripe.chargeId ? await stripe.charges.retrieve(entry.stripe.chargeId) : undefined;
+      check(`${name}: quote, ledger, Stripe invoice and charge agree to the cent`,
+        answer.status === 'succeeded' && entry.status === 'paid' && entry.amount === amount && entry.discount === discount && entry.tax === tax && entry.total === total &&
+          invoice.status === 'paid' && invoice.total === total && discountOf(invoice) === discount && taxTotal(invoice) === tax && charge.amount === total,
+        `answer ${answer.status}; quote ${total}; ledger ${entry?.amount} - ${entry?.discount} + ${entry?.tax} = ${entry?.total}; invoice ${invoice?.total} (discount ${invoice && discountOf(invoice)}, tax ${invoice && taxTotal(invoice)}); charge ${charge?.amount}`);
+      const grant = (await grantRef(db, `${campaignId}_${uid}`).get()).data();
+      const { stats } = (await publishedCampaignRef(db, campaignId).get()).data();
+      check(`${name}: ledger offer, grant used, campaign counted once`,
+        entry.campaignId === campaignId && entry.offer?.grantId === `${campaignId}_${uid}` && entry.offer.percentOff === percentOff && entry.offer.amountOff === discount &&
+          grant.usedAt && grant.purchaseId === answer.purchaseId && stats.taps === 1 && stats.grants === 1 && stats.purchases === 1 && stats.revenueCents === total,
+        `offer ${JSON.stringify(entry.offer)}; stats ${JSON.stringify(stats)}`);
+      return { entry, invoice };
+    };
+
+    for (const [plan, amount, percentOff, discount, shown] of [
+      ['web_monthly', 499, 50, 250, 50],
+      ['web_yearly', 4999, 40, 2000, 40],
+      ['web_lifetime', 14999, 33, 4950, 33],
+      ['web_monthly', 499, 95, 449, 89],
+    ]) {
+      const name = `offer ${plan} -${percentOff}%`;
+      const uid = newUid(`offer${plan}${percentOff}`);
+      const { campaignId, pass } = await passFor(uid, `${plan.slice(4)}_${percentOff}`, percentOff, [plan.slice(4)]);
+      const plans = await handleGetWebPlans({ pass }, nobody, deps);
+      const offer = plans.plans.find((row) => row.plan === plan).offer;
+      check(`${name}: the page is told the discount`, offer?.amountOff === discount && offer.discountedAmount === amount - discount && offer.percentOff === shown,
+        JSON.stringify(offer));
+      const answer = await buyWithPass(pass, plan, offer.discountedAmount);
+      const { entry } = await checkPaid(name, uid, campaignId, answer, { amount, discount, tax: 0, percentOff });
+      const customer = await stripe.customers.retrieve(entry.stripe.customerId);
+      check(`${name}: the Stripe customer has the account's email, not a token's`, customer.email === customerEmail(uid));
+      const holder = entry.stripe.subscriptionId ? await stripe.subscriptions.retrieve(entry.stripe.subscriptionId) : await stripe.invoices.retrieve(entry.stripe.invoiceId);
+      check(`${name}: campaignId and grantId in Stripe's metadata`, holder.metadata.campaignId === campaignId && holder.metadata.grantId === `${campaignId}_${uid}`);
+      if (entry.stripe.subscriptionId) {
+        const renewal = await stripe.invoices.createPreview({ subscription: entry.stripe.subscriptionId });
+        check(`${name}: the renewal is the full price`, holder.discounts.length === 0 && renewal.total === amount, `next invoice ${renewal.total}`);
+      }
+    }
+
+    // With tax, the discount comes off first and Stripe taxes the rest.
+    await db.collection('web_pricing').doc('config').update({ taxEnabled: true, blockedCountries: [] });
+    try {
+      const address = { country: 'CA', state: 'ON', postal_code: 'M5V 3L9' };
+      for (const [plan, amount, percentOff, discount] of [['web_yearly', 4999, 40, 2000], ['web_lifetime', 14999, 33, 4950]]) {
+        const uid = newUid(`offertax${plan}`);
+        const { campaignId, pass } = await passFor(uid, `tax_${plan.slice(4)}`, percentOff, [plan.slice(4)]);
+        const { quote, status } = await buyWithPass(pass, plan, amount - discount, address);
+        check(`offer with tax ${plan}: re-priced for tax with the discount shown`,
+          status === 'reprice' && quote.reason === 'tax' && quote.amount === amount && quote.discount === discount && quote.tax > 0 && quote.total === amount - discount + quote.tax,
+          JSON.stringify(quote));
+        const answer = await buyWithPass(pass, plan, quote.total, address);
+        await checkPaid(`offer with tax ${plan}`, uid, campaignId, answer, { amount, discount, tax: quote.tax, percentOff });
+      }
+    } finally {
+      await db.collection('web_pricing').doc('config').update({ taxEnabled: false, blockedCountries: FieldValue.delete() });
+    }
+
+    // An offer that ends after the page showed it.
+    {
+      const uid = newUid('offerended');
+      const { campaignId, pass } = await passFor(uid, 'ended', 40, ['yearly']);
+      await grantRef(db, `${campaignId}_${uid}`).update({ expiresAt: Timestamp.fromMillis(Date.now() - 1000) });
+      const answer = await buyWithPass(pass, 'web_yearly', 2999);
+      check('offer ended: offer_ended at the full price, no customer and nothing charged',
+        answer.status === 'reprice' && answer.quote.reason === 'offer_ended' && answer.quote.discount === 0 && answer.quote.total === 4999 && !(await mappingOf(uid)),
+        JSON.stringify(answer.quote));
+    }
+
+    // The total the page showed, on a dearer list price.
+    {
+      const uid = newUid('offerlist');
+      const { pass } = await passFor(uid, 'list', 20, ['yearly']);
+      const answer = await buyWithPass(pass, 'web_yearly', 3999, undefined, { list: 3999 });
+      check('list price not confirmed: a reprice at the same total, no customer and nothing charged',
+        answer.status === 'reprice' && answer.quote.amount === 4999 && answer.quote.total === 3999 && !(await mappingOf(uid)), JSON.stringify(answer.quote));
+    }
+
+    // A coupon that is gone at Stripe by the time the purchase uses it.
+    for (const plan of ['web_yearly', 'web_lifetime']) {
+      const uid = newUid(`offergone${plan}`);
+      const { pass } = await passFor(uid, `gone_${plan.slice(4)}`, 37, [plan.slice(4)]);
+      const discount = plan === 'web_yearly' ? 1850 : 5550;
+      const withMissingCoupon = {
+        ...deps,
+        gateway: { ...gateway, retrieveCoupon: async (id) => ({ id, valid: true, amount_off: discount, currency: 'usd', duration: 'once' }) },
+      };
+      const refused = await refusalOf(buyWithPass(pass, plan, LIST_AMOUNTS[plan] - discount, undefined, { using: withMissingCoupon }));
+      const [entry] = (await db.collection(WEB_PURCHASES_COLLECTION).where('uid', '==', uid).get()).docs.map((doc) => doc.data());
+      const invoices = (await stripe.invoices.list({ customer: entry.stripe.customerId })).data;
+      check(`coupon gone, ${plan}: refused, abandoned at once, nothing left at Stripe`,
+        refused === 'failed-precondition/purchase_not_started' && entry.status === 'abandoned' && invoices.length === 0, `${refused}; ${entry.status} ${entry.failure}; invoices ${invoices.length}`);
+    }
+
+    // Ten days into a discounted month: what /manage credits is what was paid.
+    {
+      const uid = newUid('offermanage');
+      const clock = await clockCustomer(uid, 'offer');
+      const { pass } = await passFor(uid, 'manage', 50, ['monthly']);
+      const bought = await buyWithPass(pass, 'web_monthly', 249);
+      await clock.advanceTo(clock.frozen + 10 * DAY);
+      const { quote: lifetime } = await manageAs(uid, { action: 'quote_lifetime' });
+      const { quote } = await manageAs(uid, { action: 'quote_switch_yearly' });
+      const switched = await switchAs(uid, quote);
+      const entry = switched.purchaseId ? await ledgerOf(switched.purchaseId) : undefined;
+      const invoice = entry ? await stripe.invoices.retrieve(entry.stripe.invoiceId) : undefined;
+      check('after a discounted month: the switch and the upgrade credit the price paid, undiscounted themselves',
+        bought.status === 'succeeded' && lifetime.amount === 14999 && lifetime.credit > 100 && lifetime.credit < 249 &&
+          quote.amount === 4999 && quote.credit > 100 && quote.credit < 249 && Math.abs(quote.credit - lifetime.credit) <= 1 &&
+          switched.status === 'succeeded' && invoice.total === quote.total && discountOf(invoice) === 0,
+        `upgrade ${lifetime.amount} - ${lifetime.credit}; switch ${quote.amount} - ${quote.credit} = ${quote.total}; answer ${switched.status}; invoice ${invoice?.total}`);
+      clockNow = undefined;
+    }
+  }
 
   if (RUN('switch')) {
     // 10a. End to end: quote, switch, a repeated attempt, and the renewal a year later.
@@ -642,7 +802,7 @@ try {
         const uid = TAX_FIRST;
         await clockCustomer(uid, 'tax-first');
         const { answer: quoted, confirmationToken } = await start(uid, 'web_yearly', 'tok_us', 4999, { address: ONTARIO });
-        const answer = await handleStartWebPurchase({ plan: 'web_yearly', confirmationToken, acceptedTotal: quoted.quote?.total, lang: 'en' }, caller(uid), deps);
+        const answer = await handleStartWebPurchase({ plan: 'web_yearly', confirmationToken, acceptedTotal: quoted.quote?.total, acceptedListAmount: quoted.quote?.amount, lang: 'en' }, caller(uid), deps);
         const entry = answer.purchaseId ? await ledgerOf(answer.purchaseId) : undefined;
         const invoice = entry ? await stripe.invoices.retrieve(entry.stripe.invoiceId) : undefined;
         const view = await handleGetWebSubscription({}, caller(uid), deps);

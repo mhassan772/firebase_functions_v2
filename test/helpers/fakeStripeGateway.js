@@ -48,6 +48,7 @@ function createFakeStripe(options = {}) {
     setupIntents: new Map(),
     paymentMethods: new Map(),
     prices: new Map(),
+    coupons: new Map(),
     events: [],
     idempotency: new Map(),
     /** Subscription id to the update params Stripe holds until the switch's invoice is paid. */
@@ -141,10 +142,32 @@ function createFakeStripe(options = {}) {
 
   const addressOf = (customer) => state.customers.get(customer)?.address ?? {};
 
+  /** The coupon behind a `discounts` parameter; left out, the customer's own is inherited, and "" is none. */
+  function couponOf(discounts, customer) {
+    if (discounts === undefined) return state.customers.get(customer)?.discount?.coupon;
+    return discounts ? must(state.coupons, discounts[0].coupon, "coupon") : undefined;
+  }
+
+  /**
+   * Takes a coupon's `amount_off` from the charged lines, as the sandbox showed: a line keeps its
+   * full price in `amount` and lists what was taken in `discount_amounts`. Returns the total taken.
+   */
+  function applyCoupon(lines, coupon) {
+    let left = coupon?.amount_off ?? 0;
+    for (const line of lines) {
+      const taken = Math.min(left, Math.max(0, line.amount));
+      line.discount_amounts = taken ? [{ amount: taken, discount: "di_fake" }] : [];
+      left -= taken;
+    }
+    return (coupon?.amount_off ?? 0) - left;
+  }
+  const discountOn = (line) => (line.discount_amounts ?? []).reduce((sum, row) => sum + row.amount, 0);
+  const discountRows = (amount) => (amount ? [{ amount, discount: "di_fake" }] : []);
+
   /**
    * The tax Stripe Tax adds to `lines` at `address`. With `taxRates`, each line carries its own
-   * tax in `taxes`, rounded on that line (a credit line's tax is negative), and the invoice's tax
-   * is their sum, as the sandbox showed; otherwise `taxFor`'s one amount.
+   * tax in `taxes`, on its amount after any coupon and rounded on that line (a credit line's tax
+   * is negative), and the invoice's tax is their sum, as the sandbox showed; otherwise `taxFor`'s one amount.
    */
   function applyTax(lines, address, automaticTax) {
     if (!automaticTax) return 0;
@@ -152,7 +175,7 @@ function createFakeStripe(options = {}) {
     const rate = address?.country === "CA" ? fake.taxRates[address.state] ?? 0 : 0;
     let sum = 0;
     for (const line of lines) {
-      const tax = Math.round(line.amount * rate);
+      const tax = Math.round((line.amount - discountOn(line)) * rate);
       line.taxes = tax ? [{ amount: tax }] : [];
       sum += tax;
     }
@@ -163,11 +186,12 @@ function createFakeStripe(options = {}) {
   const placeable = (address) =>
     Boolean(address?.country) && (address.country !== "CA" || Boolean(address.state || address.postal_code));
 
-  function newInvoice({ customer, subscription, lines, metadata = {}, status = "open", billingReason, automaticTax = false }) {
+  function newInvoice({ customer, subscription, lines, metadata = {}, status = "open", billingReason, automaticTax = false, coupon }) {
     const id = nextId("in");
     const subtotal = lines.reduce((sum, line) => sum + line.amount, 0);
+    const discount = status === "draft" ? 0 : applyCoupon(lines, coupon);
     const tax = status === "draft" ? 0 : applyTax(lines, addressOf(customer), automaticTax);
-    const total = subtotal + tax;
+    const total = subtotal - discount + tax;
     const invoice = {
       id,
       object: "invoice",
@@ -181,6 +205,7 @@ function createFakeStripe(options = {}) {
       subtotal,
       amount_paid: 0,
       total_taxes: tax ? [{ amount: tax }] : [],
+      total_discount_amounts: discountRows(discount),
       metadata,
       parent: subscription
         ? { type: "subscription_details", subscription_details: { subscription, metadata }, quote_details: null }
@@ -288,7 +313,7 @@ function createFakeStripe(options = {}) {
     return Math.floor(date.getTime() / 1000);
   }
 
-  function newSubscription({ customer, price, metadata = {}, status = "incomplete", automaticTax = false }) {
+  function newSubscription({ customer, price, metadata = {}, status = "incomplete", automaticTax = false, coupon }) {
     const priceObject = priceById(price);
     const start = fake.nowSec;
     const end = periodEnd(start, priceObject.recurring.interval);
@@ -323,7 +348,7 @@ function createFakeStripe(options = {}) {
       automatic_tax: { enabled: automaticTax },
     };
     state.subscriptions.set(sub.id, sub);
-    const invoice = newInvoice({ customer, subscription: sub.id, lines: [subscriptionLine(sub, start, end)], metadata, automaticTax });
+    const invoice = newInvoice({ customer, subscription: sub.id, lines: [subscriptionLine(sub, start, end)], metadata, automaticTax, coupon });
     sub.latest_invoice = invoice.id;
     emit("customer.subscription.created", sub);
     return { sub, invoice };
@@ -333,7 +358,9 @@ function createFakeStripe(options = {}) {
    * The lines of the invoice a price change with `always_invoice` raises, as the sandbox showed
    * them: the credit for the unused part of the current period first, then the new price. With
    * `billing_cycle_anchor: {type: "now"}` the new line is the full price for a period from now;
-   * otherwise it is prorated to the old anchor's period.
+   * otherwise it is prorated to the old anchor's period. The credit is of what was paid: a period
+   * whose invoice had a coupon credits the discounted price (the sandbox: 129 for 16 of 31 days of
+   * a 4.99 month sold at 2.49).
    */
   function changeLines(sub, params) {
     const item = sub.items.data.find((row) => row.id === params.items[0].id);
@@ -355,7 +382,9 @@ function createFakeStripe(options = {}) {
       },
       pricing: { price_details: { price: price.id, product: price.product } },
     });
-    const credit = -Math.round((oldPrice.unit_amount * Math.max(0, end - now)) / (end - start));
+    const paidLine = state.invoices.get(sub.latest_invoice)?.lines.data.find((row) => row.period.end === end);
+    const paid = oldPrice.unit_amount - (paidLine ? discountOn(paidLine) : 0);
+    const credit = -Math.round((paid * Math.max(0, end - now)) / (end - start));
     const charge = anchorNow ? newPrice.unit_amount : Math.round((newPrice.unit_amount * (newEnd - now)) / (newEnd - start));
     return [line(credit, oldPrice, now, end, true), line(charge, newPrice, now, newEnd, !anchorNow)];
   }
@@ -529,6 +558,8 @@ function createFakeStripe(options = {}) {
             price: params.items[0].price,
             metadata: { ...params.metadata },
             automaticTax: params.automatic_tax?.enabled === true,
+            // A `once` coupon ends with this first invoice, so nothing of it stays on the subscription.
+            coupon: couponOf(params.discounts, params.customer),
           });
           return sub;
         }),
@@ -580,9 +611,7 @@ function createFakeStripe(options = {}) {
         idempotent(key, () => {
           const invoice = newInvoice({ customer: params.customer, lines: [], metadata: { ...params.metadata }, status: "draft" });
           invoice.automatic_tax = { enabled: params.automatic_tax?.enabled === true, status: null };
-          // A customer coupon is inherited unless `discounts` is "", as Stripe documents.
-          const coupon = params.discounts !== "" ? state.customers.get(params.customer)?.discount?.coupon : undefined;
-          if (coupon?.amount_off) invoice.inheritedDiscount = coupon.amount_off;
+          invoice.draftCoupon = couponOf(params.discounts, params.customer);
           invoice.payment_settings = clone(params.payment_settings ?? null);
           return invoice;
         })
@@ -620,11 +649,11 @@ function createFakeStripe(options = {}) {
       record("finalizeInvoice", { id });
       const invoice = must(state.invoices, id, "invoice");
       if (invoice.status === "draft") {
+        const discount = applyCoupon(invoice.lines.data, invoice.draftCoupon);
+        delete invoice.draftCoupon;
         const tax = applyTax(invoice.lines.data, addressOf(invoice.customer), invoice.automatic_tax?.enabled);
-        if (invoice.inheritedDiscount) {
-          invoice.total -= invoice.inheritedDiscount;
-          invoice.subtotal -= invoice.inheritedDiscount;
-        }
+        invoice.total -= discount;
+        invoice.total_discount_amounts = discountRows(discount);
         if (tax) {
           invoice.total += tax;
           invoice.total_taxes = [{ amount: tax }];
@@ -765,17 +794,16 @@ function createFakeStripe(options = {}) {
           });
         }
       }
-      // A customer coupon is inherited unless `discounts` is "".
-      const coupon = params.customer && params.discounts !== "" ? state.customers.get(params.customer)?.discount?.coupon : undefined;
-      const discount = coupon?.amount_off ?? 0;
-      const subtotal = lines.reduce((sum, line) => sum + line.amount, 0) - discount;
+      const discount = applyCoupon(lines, couponOf(params.discounts, params.customer));
+      const subtotal = lines.reduce((sum, line) => sum + line.amount, 0);
       if (automatic && !placeable(address)) {
         return {
           object: "invoice",
-          total: subtotal,
+          total: subtotal - discount,
           subtotal,
           currency: "usd",
           total_taxes: [],
+          total_discount_amounts: discountRows(discount),
           lines: { object: "list", data: lines, has_more: false },
           automatic_tax: { enabled: true, status: "requires_location_inputs" },
         };
@@ -783,10 +811,11 @@ function createFakeStripe(options = {}) {
       const tax = applyTax(lines, address, automatic);
       return {
         object: "invoice",
-        total: subtotal + tax,
+        total: subtotal - discount + tax,
         subtotal,
         currency: "usd",
         total_taxes: tax ? [{ amount: tax }] : [],
+        total_discount_amounts: discountRows(discount),
         lines: { object: "list", data: lines, has_more: false },
         automatic_tax: { enabled: automatic, status: automatic ? "complete" : null },
       };
@@ -876,6 +905,17 @@ function createFakeStripe(options = {}) {
     async retrievePaymentMethod(id) {
       record("retrievePaymentMethod", { id });
       return clone(must(state.paymentMethods, id, "payment_method"));
+    },
+
+    async retrieveCoupon(id) {
+      record("retrieveCoupon", { id });
+      return clone(must(state.coupons, id, "coupon"));
+    },
+    async createCoupon(params) {
+      record("createCoupon", { params });
+      if (state.coupons.has(params.id)) throw stripeError("resource_already_exists", "Coupon already exists.");
+      state.coupons.set(params.id, { object: "coupon", valid: true, livemode: fake.livemode, ...params });
+      return clone(state.coupons.get(params.id));
     },
 
     async listPricesByLookupKeys(lookupKeys) {

@@ -1,7 +1,9 @@
 /// Page strings in Arabic and English, keyed by the same names.
 
-// The address the account emails take replies at, so the terms name the mailbox someone reads.
-import { AUTH_EMAIL_REPLY_TO_ADDRESS as CONTACT_ADDRESS } from "../../src/config/constants";
+/// The address the account emails take replies at (`AUTH_EMAIL_REPLY_TO_ADDRESS` in the functions'
+/// constants), so the terms name the mailbox someone reads. Written out here, and held equal by a
+/// test, because that file uses Node's `process`, which this page's build does not have.
+const CONTACT_ADDRESS = "mantooq@basira.ca";
 
 export type Lang = "ar" | "en";
 
@@ -26,6 +28,10 @@ export interface StoreWords {
   in: string;
   /// "through the App Store", "through Google Play".
   through: string;
+}
+
+function fewInArabic(count: number): boolean {
+  return count % 100 >= 3 && count % 100 <= 10;
 }
 
 const ar = {
@@ -192,6 +198,27 @@ const ar = {
   lifetimeHint: "دفعة واحدة، دون تجديد.",
   accountTitle: "اشتراكك في منطوق بريميوم",
   accountIntro: "سجّل الدخول لترى اشتراكك، أو لتشترك بالبطاقة.",
+  // Buying with a checkout pass from the app, with no sign-in.
+  openingOffer: "جارٍ فتح العرض…",
+  continuingAs: "تتابع بحساب",
+  notYouSignIn: "لست أنت؟ سجّل الدخول بحساب آخر",
+  notYouDialogTitle: "تسجيل الدخول بحساب آخر؟",
+  notYouDialogBody: (email: string) => `العرض الظاهر هنا خاص بحساب ${email}، ولن تجده بعد تسجيل الدخول بحساب آخر.`,
+  notYouStay: "لا، تابع بهذا الحساب",
+  notYouConfirm: "نعم، سجّل الدخول بحساب آخر",
+  chooseAccountTitle: "بأي حساب تريد المتابعة؟",
+  /// Around the two addresses: the offer's account, then the one signed in here.
+  chooseAccountOffer: "العرض الذي فتحته من التطبيق لحساب",
+  chooseAccountSession: "وأنت مسجّل الدخول هنا بحساب",
+  /// The buttons, before the address and after it.
+  continueWithOffer: { before: "تابع بحساب", after: "مع هذا العرض" },
+  staySignedIn: "ابقَ على حساب",
+  signInToManage: "لتغيير اشتراكك أو إلغائه، سجّل الدخول.",
+  codeInvalid: "انتهت صلاحية الرابط. ارجع إلى التطبيق واضغط على العرض مرة أخرى، أو سجّل الدخول.",
+  openOfferFailed: "تعذّر فتح العرض. ارجع إلى التطبيق واضغط على العرض مرة أخرى، أو سجّل الدخول.",
+  passEnded: "انتهت مهلة هذه الصفحة. ارجع إلى التطبيق واضغط على العرض مرة أخرى، أو سجّل الدخول.",
+  passEndedSubscribed: "انتهت مهلة هذه الصفحة. سجّل الدخول لترى اشتراكك أو لتغيّره.",
+  passEndedPaying: "انتهت مهلة هذه الصفحة قبل أن نتأكد من الدفع. سجّل الدخول لترى حالته قبل أن تدفع مرة أخرى.",
   loadingAccount: "جارٍ تحميل اشتراكك…",
   attention: "تنبيه:",
 
@@ -246,6 +273,28 @@ const ar = {
   buyLifetimeHeading: "شراء مدى الحياة",
   back: "رجوع",
 
+  // An account's own discount, on the first payment only.
+  offerBadge: (percent: number) => `خصم ${percent.toLocaleString("ar-u-nu-arab")}٪`,
+  offerTitle: (percent: number) => `خصم ${percent.toLocaleString("ar-u-nu-arab")}٪ على الدفعة الأولى`,
+  offerTitleMonthly: (percent: number) => `خصم ${percent.toLocaleString("ar-u-nu-arab")}٪ على الدفعة الأولى من الخطة الشهرية`,
+  offerTitleYearly: (percent: number) => `خصم ${percent.toLocaleString("ar-u-nu-arab")}٪ على الدفعة الأولى من الخطة السنوية`,
+  offerTitleLifetime: (percent: number) => `خصم ${percent.toLocaleString("ar-u-nu-arab")}٪ على خطة «مدى الحياة»`,
+  offerEndsIn: "ينتهي العرض خلال",
+  offerEndsAt: (deadline: string) => `ينتهي العرض في ${deadline}.`,
+  offerEnded: "انتهى العرض، والأسعار أدناه هي الأسعار الحالية.",
+  /// A counted noun after its number: plural for 3 to 10, singular for the rest.
+  countdownDays: (count: number): string => (fewInArabic(count) ? "أيام" : "يوم"),
+  countdownHours: (count: number): string => (fewInArabic(count) ? "ساعات" : "ساعة"),
+  countdownMinutes: (count: number): string => (fewInArabic(count) ? "دقائق" : "دقيقة"),
+  countdownSeconds: (count: number): string => (fewInArabic(count) ? "ثوانٍ" : "ثانية"),
+  /// Spoken before the two prices, since a struck-through price is only seen.
+  priceBefore: "السعر قبل الخصم:",
+  priceNow: "السعر الآن:",
+  firstMonth: (price: string) => `${price} للشهر الأول`,
+  firstYear: (price: string) => `${price} للسنة الأولى`,
+  /// `price` is "٤٩٫٩٩ دولار سنويًا".
+  offerRenews: (price: string) => `ثم ${price} عند التجديد`,
+
   choosePlan: "اختر الخطة",
   cardHeading: "بيانات البطاقة",
   cardsOnly: "تُقبل البطاقات فقط، ومنها Apple Pay وGoogle Pay.",
@@ -266,6 +315,10 @@ const ar = {
     `تدفع اليوم ${today}، ثم يتجدد الاشتراك كل سنة بالمبلغ نفسه حتى تلغيه. لا تُسترد المبالغ المدفوعة.`,
   payNoteLifetime: (today: string) =>
     `تدفع اليوم ${today} مرة واحدة، ولا يتجدد. لا تُسترد المبالغ المدفوعة.`,
+  payNoteOfferMonthly: (today: string, full: string) =>
+    `تدفع اليوم ${today}، ثم يتجدد الاشتراك كل شهر بمبلغ ${full} حتى تلغيه. لا تُسترد المبالغ المدفوعة.`,
+  payNoteOfferYearly: (today: string, full: string) =>
+    `تدفع اليوم ${today}، ثم يتجدد الاشتراك كل سنة بمبلغ ${full} حتى تلغيه. لا تُسترد المبالغ المدفوعة.`,
   noticeNoRefunds: "لا تُسترد المبالغ المدفوعة.",
   // The sentence under every pay and confirm button; `terms` is the link's own text.
   termsAccept: (terms: string) => `بالدفع توافق على ${terms}.`,
@@ -287,6 +340,13 @@ const ar = {
   quoteTaxBody: "تُضاف الضريبة بحسب عنوانك، ولم يُخصم أي مبلغ. اضغط زر الدفع إن وافقت.",
   quoteAnnouncement: (total: string) => `تغيّر السعر، والإجمالي الجديد ${total}. لم يُخصم أي مبلغ.`,
   quoteTaxAnnouncement: (total: string) => `الإجمالي مع الضريبة ${total}. لم يُخصم أي مبلغ.`,
+  quoteDiscount: "الخصم",
+  quoteRenewal: "سعر التجديد",
+  quoteReviewBoth: "لم يُخصم أي مبلغ. راجع إجمالي اليوم وسعر التجديد، ثم اضغط زر الدفع إن وافقت عليهما.",
+  quoteRenewalAnnouncement: (total: string, renewal: string) => `تغيّر السعر: تدفع اليوم ${total}، وسعر التجديد ${renewal}. لم يُخصم أي مبلغ.`,
+  quoteOfferEndedHeading: "انتهى العرض",
+  quoteOfferEnded: (price: string) => `السعر الآن ${price}.`,
+  quoteOfferEndedAnnouncement: (total: string) => `انتهى العرض، والإجمالي الآن ${total}. لم يُخصم أي مبلغ.`,
   provinceLabel: "المقاطعة أو الإقليم في كندا",
   provinceChoose: "اختر…",
   provinceNeeded: "اختر مقاطعتك أو إقليمك في كندا لنحسب الضريبة، ثم اضغط زر الدفع.",
@@ -323,6 +383,7 @@ const ar = {
     `لديك اشتراك عبر ${store.through} يتجدد تلقائيًا، ولم يُخصم أي مبلغ. أوقف التجديد في ${store.in} أولًا، أو اختر «مدى الحياة».`,
   paymentNoAnswer: "لم يصل رد. حاول مرة أخرى: لن يُخصم منك مرتين للدفعة نفسها.",
   paymentFailed: "تعذّر إكمال الدفع. حاول مرة أخرى بعد قليل، ولن يُخصم منك مرتين للدفعة نفسها.",
+  purchaseNotStarted: "تعذّر بدء الدفع، ولم يُخصم أي مبلغ. حاول مرة أخرى.",
   authenticationNotCompleted: "لم يكتمل تأكيد الدفع، ولم يُخصم أي مبلغ. حاول مرة أخرى.",
   purchaseInProgress: "هناك دفعة أخرى لهذا الحساب قيد التنفيذ، ولم يُخصم شيء من هذه المحاولة. أكملها في النافذة الأخرى، أو انتظر بضع دقائق ثم حاول مرة أخرى.",
   accountDeleted: "لا يمكن المتابعة بهذا الحساب، وتم تسجيل خروجك.",
@@ -626,6 +687,24 @@ const en: Strings = {
   lifetimeHint: "One payment, no renewals.",
   accountTitle: "Your Mantooq Premium",
   accountIntro: "Sign in to see your subscription, or to subscribe by card.",
+  openingOffer: "Opening the offer…",
+  continuingAs: "You're continuing as",
+  notYouSignIn: "Not you? Sign in with another account",
+  notYouDialogTitle: "Sign in with another account?",
+  notYouDialogBody: (email: string) => `The offer shown here belongs to ${email}. It won't be there once you sign in with another account.`,
+  notYouStay: "No, continue with this account",
+  notYouConfirm: "Yes, sign in with another account",
+  chooseAccountTitle: "Which account do you want to continue with?",
+  chooseAccountOffer: "The offer you opened from the app is for",
+  chooseAccountSession: "You're signed in here as",
+  continueWithOffer: { before: "Continue as", after: "with this offer" },
+  staySignedIn: "Stay signed in as",
+  signInToManage: "Sign in to change or cancel your subscription.",
+  codeInvalid: "This link has expired. Go back to the app and tap the offer again, or sign in.",
+  openOfferFailed: "Couldn't open the offer. Go back to the app and tap the offer again, or sign in.",
+  passEnded: "This page has timed out. Go back to the app and tap the offer again, or sign in.",
+  passEndedSubscribed: "This page has timed out. Sign in to see or change your subscription.",
+  passEndedPaying: "This page timed out before we could confirm the payment. Sign in to see where it stands before paying again.",
   loadingAccount: "Loading your subscription…",
   attention: "Attention:",
 
@@ -681,6 +760,24 @@ const en: Strings = {
   buyLifetimeHeading: "Buy lifetime",
   back: "Back",
 
+  offerBadge: (percent: number) => `${percent}% off`,
+  offerTitle: (percent: number) => `${percent}% off the first payment`,
+  offerTitleMonthly: (percent: number) => `${percent}% off the first payment of the monthly plan`,
+  offerTitleYearly: (percent: number) => `${percent}% off the first payment of the yearly plan`,
+  offerTitleLifetime: (percent: number) => `${percent}% off the lifetime plan`,
+  offerEndsIn: "The offer ends in",
+  offerEndsAt: (deadline: string) => `The offer ends on ${deadline}.`,
+  offerEnded: "The offer has ended. The prices below are the current ones.",
+  countdownDays: (count: number) => (count === 1 ? "day" : "days"),
+  countdownHours: (count: number) => (count === 1 ? "hour" : "hours"),
+  countdownMinutes: (count: number) => (count === 1 ? "minute" : "minutes"),
+  countdownSeconds: (count: number) => (count === 1 ? "second" : "seconds"),
+  priceBefore: "Price before the discount:",
+  priceNow: "Price now:",
+  firstMonth: (price: string) => `${price} for the first month`,
+  firstYear: (price: string) => `${price} for the first year`,
+  offerRenews: (price: string) => `Then ${price} when it renews`,
+
   choosePlan: "Choose a plan",
   cardHeading: "Card details",
   cardsOnly: "Only cards are accepted, including Apple Pay and Google Pay.",
@@ -700,6 +797,10 @@ const en: Strings = {
   payNoteYearly: (today: string) => `You pay ${today} today. It renews every year for the same amount until you cancel. Payments are not refundable.`,
   payNoteLifetime: (today: string) =>
     `You pay ${today} once, today, and it never renews. Payments are not refundable.`,
+  payNoteOfferMonthly: (today: string, full: string) =>
+    `You pay ${today} today. It then renews every month for ${full} until you cancel. Payments are not refundable.`,
+  payNoteOfferYearly: (today: string, full: string) =>
+    `You pay ${today} today. It then renews every year for ${full} until you cancel. Payments are not refundable.`,
   noticeNoRefunds: "Payments are not refundable.",
   termsAccept: (terms: string) => `By paying, you accept the ${terms}.`,
   termsLinkText: "subscription terms",
@@ -720,6 +821,13 @@ const en: Strings = {
   quoteTaxBody: "Tax is added for your address, and nothing was charged. Press the pay button if you agree.",
   quoteAnnouncement: (total: string) => `The price changed. The new total is ${total}. Nothing was charged.`,
   quoteTaxAnnouncement: (total: string) => `The total with tax is ${total}. Nothing was charged.`,
+  quoteDiscount: "Discount",
+  quoteRenewal: "Renewal price",
+  quoteReviewBoth: "Nothing was charged. Check today's total and the renewal price, then press the pay button if you accept both.",
+  quoteRenewalAnnouncement: (total: string, renewal: string) => `The price changed. You pay ${total} today, and the renewal price is ${renewal}. Nothing was charged.`,
+  quoteOfferEndedHeading: "The offer has ended",
+  quoteOfferEnded: (price: string) => `The price is now ${price}.`,
+  quoteOfferEndedAnnouncement: (total: string) => `The offer has ended. The total is now ${total}. Nothing was charged.`,
   provinceLabel: "Province or territory in Canada",
   provinceChoose: "Choose…",
   provinceNeeded: "Choose your province or territory in Canada so tax can be worked out, then press the pay button.",
@@ -753,6 +861,7 @@ const en: Strings = {
     `You have ${store.a} subscription that renews automatically, and nothing was charged. Turn off its renewal ${store.in} first, or choose lifetime.`,
   paymentNoAnswer: "We didn't get an answer. Try again: you won't be charged twice for the same payment.",
   paymentFailed: "We couldn't complete the payment. Try again in a moment: you won't be charged twice for the same payment.",
+  purchaseNotStarted: "The payment couldn't be started, and nothing was charged. Try again.",
   authenticationNotCompleted: "The payment wasn't confirmed, and nothing was charged. Try again.",
   purchaseInProgress:
     "Another payment for this account is already in progress, and nothing was charged for this attempt. Finish it in the other tab, or wait a few minutes and try again.",
