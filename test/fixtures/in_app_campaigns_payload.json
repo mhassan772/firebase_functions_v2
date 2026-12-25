@@ -49,6 +49,24 @@
         {"label": {"ar": "تبرّع الآن"}, "action": {"type": "open_route", "value": "DonationPage"}},
         {"label": {"ar": "لاحقًا"}, "action": {"type": "close"}}
       ]
+    },
+    {
+      "id": "c_gulf_2027",
+      "v": 1,
+      "priority": 40,
+      "end": "2027-12-31T23:59:59Z",
+      "audience": {"sub": "any", "countries": {"mode": "only", "codes": ["AE", "KW", "SA"], "unknown": "hide"}},
+      "text": {
+        "ar": {
+          "title": "ساهم في تسجيل كتاب جديد",
+          "body": "تبرعك يساعدنا على تسجيل كتب جديدة وإتاحتها للجميع مجانًا."
+        }
+      },
+      "looks": [{"type": "sheet", "max": 2, "wait_hours": 72}],
+      "buttons": [
+        {"label": {"ar": "تبرّع الآن"}, "action": {"type": "open_route", "value": "DonationPage"}},
+        {"label": {"ar": "لاحقًا"}, "action": {"type": "close"}}
+      ]
     }
   ]
 }

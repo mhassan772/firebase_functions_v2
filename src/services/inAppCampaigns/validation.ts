@@ -1,3 +1,4 @@
+import { ALPHA2_CODES } from "../../utils/countryCodes";
 import {
   BUILDS,
   Campaign,
@@ -6,11 +7,14 @@ import {
   CampaignAction,
   CampaignAudience,
   CampaignButton,
+  CampaignCountries,
   CampaignLook,
   CampaignProblem,
   CampaignText,
   CampaignWebOffer,
+  COUNTRY_MODES,
   DEFAULT_PRIORITY,
+  MAX_COUNTRY_CODES,
   OFFER_PLANS,
   OfferPlan,
   OPEN_ROUTE_ALLOW_LIST,
@@ -19,6 +23,7 @@ import {
   PLATFORMS,
   SUB_AUDIENCES,
   TEST_ID_SUFFIX,
+  UNKNOWN_COUNTRY,
 } from "./types";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -115,7 +120,7 @@ function readAudience(check: Checker, value: unknown): CampaignAudience {
   const path = "campaign.audience";
   const source = check.object(value, path);
   if (!source) return { sub: "any" };
-  check.knownKeys(source, path, ["sub", "min_hours", "min_days", "platforms", "builds", "min_build", "max_build"]);
+  check.knownKeys(source, path, ["sub", "min_hours", "min_days", "platforms", "builds", "min_build", "max_build", "countries"]);
   const audience: CampaignAudience = { sub: check.oneOf(source.sub, `${path}.sub`, SUB_AUDIENCES) };
   if (source.min_hours !== undefined) audience.min_hours = check.int(source.min_hours, `${path}.min_hours`, 0);
   if (source.min_days !== undefined) audience.min_days = check.int(source.min_days, `${path}.min_days`, 0);
@@ -126,7 +131,22 @@ function readAudience(check: Checker, value: unknown): CampaignAudience {
   if (audience.min_build !== undefined && audience.max_build !== undefined && audience.min_build > audience.max_build) {
     check.fail(`${path}.max_build`, "Must not be below min_build.");
   }
+  if (source.countries !== undefined) {
+    const countries = readCountries(check, source.countries, `${path}.countries`);
+    if (countries) audience.countries = countries;
+  }
   return audience;
+}
+
+function readCountries(check: Checker, value: unknown, path: string): CampaignCountries | null {
+  const source = check.object(value, path);
+  if (!source) return null;
+  check.knownKeys(source, path, ["mode", "codes", "unknown"]);
+  return {
+    mode: check.oneOf(source.mode, `${path}.mode`, COUNTRY_MODES),
+    codes: check.countryCodes(source.codes, `${path}.codes`),
+    unknown: check.oneOf(source.unknown, `${path}.unknown`, UNKNOWN_COUNTRY),
+  };
 }
 
 function readText(check: Checker, value: unknown, hasBanner: boolean): Record<string, CampaignText> {
@@ -312,6 +332,20 @@ class Checker {
       return value as T[];
     }
     this.fail(path, `Must be a list of one or more, without repeats, of: ${allowed.join(", ")}.`);
+    return [];
+  }
+
+  countryCodes(value: unknown, path: string): string[] {
+    if (
+      Array.isArray(value) &&
+      value.length > 0 &&
+      value.length <= MAX_COUNTRY_CODES &&
+      new Set(value).size === value.length &&
+      value.every((entry) => ALPHA2_CODES.has(entry))
+    ) {
+      return value as string[];
+    }
+    this.fail(path, `Must be a list of 1 to ${MAX_COUNTRY_CODES} assigned two-letter country codes in upper case, without repeats.`);
     return [];
   }
 

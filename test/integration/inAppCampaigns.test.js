@@ -11,10 +11,11 @@ const { admin } = require("../../lib/config/admin");
 const { createInAppCampaignsHandler, handleAdminInAppCampaigns } = require("../../lib/handlers/inAppCampaignsHandler");
 const { EmulatorRemoteConfigGateway, addCampaignStats, readPublishedCampaign, testerHash } = require("../../lib/services/inAppCampaigns");
 const { requirePortalRole } = require("../../lib/utils/adminRole");
-const { NOW, donateDraft, offerDraft, payload } = require("../helpers/inAppCampaignDrafts");
+const { NOW, donateDraft, draftOf, offerDraft, payload } = require("../helpers/inAppCampaignDrafts");
 
 const OFFER = "c_8f3k2m1q";
 const DONATE = "c_donate_2027";
+const GULF = "c_gulf_2027";
 const db = () => admin.firestore();
 const refusedWith = (status, code) => (error) => error.code === status && error.details?.code === code;
 
@@ -65,6 +66,9 @@ beforeEach(async () => {
   await db().doc("users_adminv2/content-1").set({ roles: ["content-manager"], active: true });
   await setDraft(OFFER, offerDraft());
   await setDraft(DONATE, donateDraft());
+  const gulf = draftOf(payload.campaigns[2]);
+  gulf.campaign.audience.countries.codes.reverse(); // Phones get them in ascending order all the same.
+  await setDraft(GULF, gulf);
 
   remote = new FakeRemoteConfig();
   now = NOW;
@@ -81,11 +85,12 @@ beforeEach(async () => {
 describe("publish", () => {
   test("writes the published copy and delivers exactly the canonical payload", async () => {
     await call({ action: "publish", id: DONATE });
+    await call({ action: "publish", id: GULF });
     const reply = await call({ action: "publish", id: OFFER });
-    const delivery = { state: "delivered", rcVersion: "102", at: NOW, error: null };
+    const delivery = { state: "delivered", rcVersion: "103", at: NOW, error: null };
     assert.deepEqual(reply, { ok: true, campaign: { id: OFFER, status: "live", rev: 1, isTest: false, delivery }, delivery });
     assert.deepEqual(JSON.parse(remote.value), payload);
-    assert.equal(remote.descriptions[1], `In-app campaigns: publish ${OFFER} by admin-1@example.test`);
+    assert.equal(remote.descriptions[2], `In-app campaigns: publish ${OFFER} by admin-1@example.test`);
 
     const { publishedAt, offer, delivery: stored, ...copy } = await published(OFFER);
     assert.deepEqual(copy, {
@@ -101,7 +106,7 @@ describe("publish", () => {
     });
     assert.equal(publishedAt.toMillis(), NOW);
     assert.deepEqual([offer.percentOff, offer.plans, offer.deadline.toDate().toISOString()], [40, ["yearly"], "2027-12-31T23:59:59.000Z"]);
-    assert.deepEqual([stored.state, stored.rcVersion, stored.at.toMillis(), stored.error], ["delivered", "102", NOW, null]);
+    assert.deepEqual([stored.state, stored.rcVersion, stored.at.toMillis(), stored.error], ["delivered", "103", NOW, null]);
   });
 
   test("a new revision keeps the counters and restarts a paused campaign", async () => {
@@ -157,6 +162,7 @@ describe("publish", () => {
 
   test("two admins publishing at once both end up in the value", async () => {
     remote = new EmulatorRemoteConfigGateway(db);
+    await call({ action: "publish", id: GULF });
     await Promise.all([call({ action: "publish", id: OFFER }), call({ action: "publish", id: DONATE })]);
     const value = (await db().doc(EmulatorRemoteConfigGateway.DOCUMENT).get()).get("value");
     assert.deepEqual(JSON.parse(value), payload);
@@ -165,12 +171,12 @@ describe("publish", () => {
 
   test("an invalid draft is refused with its problems, and nothing is written", async () => {
     const draft = offerDraft();
-    draft.campaign.audience.countries = ["EG"];
+    draft.campaign.audience.regions = ["EG"];
     await setDraft(OFFER, draft);
     await assert.rejects(call({ action: "publish", id: OFFER }), (error) => {
       assert.deepEqual(error.details, {
         code: "invalid_campaign",
-        problems: [{ path: "campaign.audience.countries", message: "Unknown field." }],
+        problems: [{ path: "campaign.audience.regions", message: "Unknown field." }],
       });
       return error.code === "invalid-argument";
     });

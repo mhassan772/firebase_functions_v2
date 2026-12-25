@@ -40,7 +40,8 @@ export const ISO_ALPHA3_TO_ALPHA2: Readonly<Record<string, string>> = Object.fre
   ZWE: "ZW",
 });
 
-const ALPHA2_CODES: ReadonlySet<string> = new Set(Object.values(ISO_ALPHA3_TO_ALPHA2));
+/** Every officially assigned two-letter code, upper case. */
+export const ALPHA2_CODES: ReadonlySet<string> = new Set(Object.values(ISO_ALPHA3_TO_ALPHA2));
 
 /** The two-letter code for an ISO 3166-1 code in either form and any case, or undefined. */
 export function toAlpha2(code: string): string | undefined {

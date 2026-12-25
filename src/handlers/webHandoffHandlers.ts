@@ -115,7 +115,7 @@ function hasLiveWebOffer({ status, campaign }: PublishedCampaign, now: Date): bo
   return status === "live" && webOffer !== undefined && Date.parse(end) > nowMs && (start === undefined || Date.parse(start) <= nowMs);
 }
 
-/** The parts of the audience the server can judge; the rest (platform, build, days) only the app knows. */
+/** The parts of the audience the server can judge; the rest (platform, build, days, countries) only the app knows. */
 async function isEligible({ isTest, testers, campaign }: PublishedCampaign, uid: string, now: Date, deps: WebHandoffDeps): Promise<boolean> {
   if (isTest && !testers?.includes(uid)) return false;
   const { sub, min_hours: minHours } = campaign.audience;

@@ -258,6 +258,12 @@ describe("startWebHandoff", () => {
     assert.ok((await tap(env, SECOND)).url);
   });
 
+  test("a country rule is the phone's to judge: an account the server knows elsewhere still gets a link", async () => {
+    const env = await setup({ known: { appReport: "EG", storePurchase: ["EG"] } });
+    await publish(OFFER, { campaign: { audience: { sub: "any", countries: { mode: "only", codes: ["AE", "SA"], unknown: "hide" } } } });
+    assert.ok((await tap(env)).url);
+  });
+
   test("a test copy: refused to a non-tester; a tester's tap and grant are not counted", async () => {
     const env = await setup();
     const id = `${OFFER}_test`;

@@ -11,6 +11,7 @@ const {
   validateDraft,
 } = require("../lib/services/inAppCampaigns");
 const { createInAppCampaignsHandler, parseInAppCampaignsRequest } = require("../lib/handlers/inAppCampaignsHandler");
+const { ALPHA2_CODES } = require("../lib/utils/countryCodes");
 const { NOW, donateDraft, draftOf, offerDraft, payload } = require("./helpers/inAppCampaignDrafts");
 
 const ID = "c_8f3k2m1q";
@@ -55,7 +56,7 @@ describe("draft validation", () => {
     ["end in the past", (c) => ((c.start = null), (c.end = "2026-12-24T12:00:00Z")), "campaign.end", "offer.deadline"],
     ["no audience", (c) => delete c.audience, "campaign.audience"],
     ["unknown sub", (c) => (c.audience.sub = "trial"), "campaign.audience.sub"],
-    ["unknown audience key", (c) => (c.audience.countries = ["EG"]), "campaign.audience.countries"],
+    ["unknown audience key", (c) => (c.audience.regions = ["EG"]), "campaign.audience.regions"],
     ["negative min_hours", (c) => (c.audience.min_hours = -1), "campaign.audience.min_hours"],
     ["null min_days", (c) => (c.audience.min_days = null), "campaign.audience.min_days"],
     ["unknown platform", (c) => (c.audience.platforms = ["web"]), "campaign.audience.platforms"],
@@ -128,6 +129,49 @@ describe("draft validation", () => {
       (c, d) => (d.offer = null),
     ];
     for (const change of changes) assert.deepEqual(pathsAfter(change), [], String(change));
+  });
+
+  describe("audience.countries", () => {
+    const at = "campaign.audience.countries";
+    const rule = (changes = {}) => ({ mode: "only", codes: ["SA", "AE"], unknown: "hide", ...changes });
+    const pathsFor = (countries) => pathsAfter((c) => (c.audience.countries = countries));
+    const assigned = [...ALPHA2_CODES];
+
+    test("accepts a valid rule and publishes it as it was given", () => {
+      const draft = offerDraft();
+      draft.campaign.audience.countries = rule();
+      const { problems, value } = validateDraft(ID, draft, NOW);
+      assert.deepEqual(problems, []);
+      assert.deepEqual(value.campaign.audience.countries, rule());
+      for (const valid of [rule({ mode: "except", unknown: "show" }), rule({ codes: ["EG"] }), rule({ codes: assigned.slice(0, 100) })]) {
+        assert.deepEqual(pathsFor(valid), []);
+      }
+    });
+
+    const without = (key) => {
+      const { [key]: _dropped, ...rest } = rule();
+      return rest;
+    };
+    for (const [what, countries, path] of [
+      ["null", null, at],
+      ["a list", ["EG"], at],
+      ["no mode", without("mode"), `${at}.mode`],
+      ["no codes", without("codes"), `${at}.codes`],
+      ["no unknown", without("unknown"), `${at}.unknown`],
+      ["an unknown key", rule({ regions: ["gulf"] }), `${at}.regions`],
+      ["a bad mode", rule({ mode: "all" }), `${at}.mode`],
+      ["a bad unknown", rule({ unknown: true }), `${at}.unknown`],
+      ["empty codes", rule({ codes: [] }), `${at}.codes`],
+      ["codes that are not a list", rule({ codes: "SA" }), `${at}.codes`],
+      ["a repeated code", rule({ codes: ["SA", "SA"] }), `${at}.codes`],
+      ["101 codes", rule({ codes: assigned.slice(0, 101) }), `${at}.codes`],
+      ["a lower-case code", rule({ codes: ["SA", "ae"] }), `${at}.codes`],
+      ["a three-letter code", rule({ codes: ["SAU"] }), `${at}.codes`],
+      ["the unassigned code XK", rule({ codes: ["XK"] }), `${at}.codes`],
+      ["the unassigned code ZZ", rule({ codes: ["ZZ"] }), `${at}.codes`],
+    ]) {
+      test(`refuses: ${what}`, () => assert.deepEqual(pathsFor(countries), [path]));
+    }
   });
 
   test("reports every problem at once, and refuses what is not a draft", () => {
@@ -206,6 +250,16 @@ describe("compile", () => {
     );
     assert.deepEqual(value.campaigns.map((entry) => entry.id), ["c_high", "c_aaaa", "c_bbbb"]);
     assert.equal(compileValue([], NOW), '{"v":1,"campaigns":[]}');
+  });
+
+  test("country codes are sent in ascending order, and the published copy is left as it was", () => {
+    const countries = { mode: "except", codes: ["SA", "AE", "KW"], unknown: "show" };
+    const source = { ...campaign("c_aaaa"), audience: { sub: "any", countries } };
+    const copies = [live(source), live({ ...source, id: "c_a_test" }, { isTest: true, testers: ["user-1"] })];
+    for (const entry of compilePayload(copies, NOW).campaigns) {
+      assert.deepEqual(entry.audience, { sub: "any", countries: { ...countries, codes: ["AE", "KW", "SA"] } });
+    }
+    assert.deepEqual(countries.codes, ["SA", "AE", "KW"]);
   });
 
   test("only a test copy carries hashes, never an account id", () => {
