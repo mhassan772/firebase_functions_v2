@@ -32,11 +32,23 @@ export const OPEN_ROUTE_ALLOW_LIST: readonly string[] = [
 export const SUB_AUDIENCES = ["free", "premium", "any"] as const;
 export const PLATFORMS = ["android", "ios"] as const;
 export const BUILDS = ["store", "direct"] as const;
+export const COUNTRY_MODES = ["only", "except"] as const;
+export const UNKNOWN_COUNTRY = ["show", "hide"] as const;
+export const MAX_COUNTRY_CODES = 100;
 export const PLACES = ["direct", "us_app_store", "us_google_play", "elsewhere"] as const;
 export const OTHERWISE = ["no_button", "hide"] as const;
 export const OFFER_PLANS = ["monthly", "yearly", "lifetime"] as const;
 
 export type OfferPlan = (typeof OFFER_PLANS)[number];
+
+/** A limit on the store account's country (the SIM's on direct builds), never the person's location. */
+export interface CampaignCountries {
+  mode: (typeof COUNTRY_MODES)[number];
+  /** Two-letter, upper case. In the draft's order here; the compile step sorts them. */
+  codes: string[];
+  /** What a phone does while it has no country. */
+  unknown: (typeof UNKNOWN_COUNTRY)[number];
+}
 
 export interface CampaignAudience {
   sub: (typeof SUB_AUDIENCES)[number];
@@ -46,6 +58,7 @@ export interface CampaignAudience {
   builds?: (typeof BUILDS)[number][];
   min_build?: number;
   max_build?: number;
+  countries?: CampaignCountries;
 }
 
 export interface CampaignText {

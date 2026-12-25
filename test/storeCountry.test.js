@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
 const { describe, test } = require("node:test");
 const { Timestamp } = require("firebase-admin/firestore");
 const { ISO_ALPHA3_TO_ALPHA2, toAlpha2 } = require("../lib/utils/countryCodes");
@@ -60,6 +61,16 @@ describe("country codes", () => {
     }
     assert.equal(toAlpha2(undefined), undefined);
     assert.equal(toAlpha2(42), undefined);
+  });
+
+  // The app and the admin portal carry copies of this table, guarded by the same hashes. A change
+  // here has to be made in all three.
+  test("the table is the one the app and the portal copied", () => {
+    const sha256 = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+    const pairs = Object.entries(ISO_ALPHA3_TO_ALPHA2).map(([alpha3, alpha2]) => `${alpha3}:${alpha2}`).sort();
+    assert.equal(sha256(pairs.join(",")), "4fea7c5b0cfa9f8032415ddcdf562a2a1a0a54854031b4a2f41ffa329f38cc88");
+    const codes = [...new Set(Object.values(ISO_ALPHA3_TO_ALPHA2))].sort();
+    assert.equal(sha256(codes.join(",")), "1e05631f6e613a0c8a7174d385daf8e92426f673fcb49fb791ef06e61c83e16f");
   });
 });
 

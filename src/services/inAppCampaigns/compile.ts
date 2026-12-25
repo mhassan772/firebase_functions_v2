@@ -61,7 +61,15 @@ export function toTestCampaign(campaign: Campaign, nowMs: number): Campaign {
 }
 
 function toPayloadCampaign(copy: CompilableCampaign): PayloadCampaign {
-  if (!copy.isTest) return copy.campaign;
+  const campaign = withSortedCountries(copy.campaign);
+  if (!copy.isTest) return campaign;
   // An empty list would still hide the copy from everyone; a missing one would show it to everyone.
-  return { ...copy.campaign, test: (copy.testers ?? []).map(testerHash) };
+  return { ...campaign, test: (copy.testers ?? []).map(testerHash) };
+}
+
+/** Country codes in ascending order, whatever order the draft held. */
+function withSortedCountries(campaign: Campaign): Campaign {
+  const { countries } = campaign.audience;
+  if (!countries) return campaign;
+  return { ...campaign, audience: { ...campaign.audience, countries: { ...countries, codes: [...countries.codes].sort() } } };
 }
