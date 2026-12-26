@@ -69,7 +69,12 @@ export interface CampaignText {
 
 export type CampaignLook =
   | { type: "popup" | "sheet"; max: number; wait_hours: number }
-  | { type: "banner"; return_days: number };
+  | {
+      type: "banner";
+      return_days: number;
+      /** The last days in which the banner says how long is left; 0 is every day, and absent is never. */
+      countdown_days?: number;
+    };
 
 export type CampaignAction =
   | { type: "open_url" | "open_route"; value: string }

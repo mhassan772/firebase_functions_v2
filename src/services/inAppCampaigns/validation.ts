@@ -97,7 +97,8 @@ export function validateDraft(id: string, draft: unknown, nowMs: number): DraftV
   const buttons = readButtons(check, source.buttons);
   const sellsOffer = buttons.some((button) => button.action.type === "web_offer");
   const webOffer = readWebOffer(check, source.web_offer, sellsOffer);
-  const offer = readOffer(check, root.offer, sellsOffer, nowMs, endMs);
+  const countsDown = looks.some((look) => look.type === "banner" && look.countdown_days !== undefined);
+  const offer = readOffer(check, root.offer, sellsOffer, nowMs, endMs, countsDown);
 
   if (check.problems.length > 0) return { problems: check.problems, value: null };
   const campaign: Campaign = {
@@ -183,7 +184,13 @@ function readLooks(check: Checker, value: unknown): CampaignLook[] {
     seen.add(type);
     looks.push(
       type === "banner"
-        ? { type, return_days: check.int(source.return_days, `${at}.return_days`, 0, 90) }
+        ? {
+            type,
+            return_days: check.int(source.return_days, `${at}.return_days`, 0, 90),
+            ...(isAbsent(source.countdown_days)
+              ? {}
+              : { countdown_days: check.int(source.countdown_days, `${at}.countdown_days`, 0, 90) }),
+          }
         : {
             type,
             max: check.int(source.max, `${at}.max`, 1, 20),
@@ -254,7 +261,14 @@ function readWebOffer(check: Checker, value: unknown, sellsOffer: boolean): Camp
   };
 }
 
-function readOffer(check: Checker, value: unknown, sellsOffer: boolean, nowMs: number, endMs: number | null): ValidatedOffer | null {
+function readOffer(
+  check: Checker,
+  value: unknown,
+  sellsOffer: boolean,
+  nowMs: number,
+  endMs: number | null,
+  countsDown: boolean
+): ValidatedOffer | null {
   if (isAbsent(value)) return null;
   if (!sellsOffer) check.fail("offer", "Needs a button whose action is web_offer.");
   const source = check.object(value, "offer");
@@ -271,6 +285,9 @@ function readOffer(check: Checker, value: unknown, sellsOffer: boolean, nowMs: n
     check.fail("offer.deadline", "Must not be before the campaign ends.");
   } else if (endMs !== null && deadlineMs > endMs + OFFER_DEADLINE_AFTER_END_MS) {
     check.fail("offer.deadline", "Must not be more than 30 days after the campaign ends.");
+  } else if (countsDown && endMs !== null && deadlineMs !== endMs) {
+    // The banner counts down to the campaign's end, so a discount that lasted longer would make it untrue.
+    check.fail("offer.deadline", "Must be the campaign's end while the banner counts down to it.");
   }
   return { percentOff, plans, deadlineMs };
 }

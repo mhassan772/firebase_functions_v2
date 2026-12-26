@@ -80,6 +80,14 @@ describe("draft validation", () => {
     ["wait_hours 721", (c) => (c.looks[0].wait_hours = 721), "campaign.looks.0.wait_hours"],
     ["no wait_hours", (c) => delete c.looks[0].wait_hours, "campaign.looks.0.wait_hours"],
     ["return_days 91", (c) => (c.looks[1].return_days = 91), "campaign.looks.1.return_days"],
+    ["countdown_days 91", (c) => (c.looks[1].countdown_days = 91), "campaign.looks.1.countdown_days"],
+    ["countdown_days below 0", (c) => (c.looks[1].countdown_days = -1), "campaign.looks.1.countdown_days"],
+    ["fractional countdown_days", (c) => (c.looks[1].countdown_days = 2.5), "campaign.looks.1.countdown_days"],
+    [
+      "a countdown to an end the discount outlasts",
+      (c, d) => ((c.looks[1].countdown_days = 3), (d.offer.deadline = "2028-01-01T00:00:00Z")),
+      "offer.deadline",
+    ],
     ["no buttons", (c) => (c.buttons = []), "campaign.buttons", "campaign.web_offer", "offer"],
     ["three buttons", (c) => c.buttons.push(c.buttons[1]), "campaign.buttons"],
     ["long label", (c) => (c.buttons[1].label.ar = "x".repeat(31)), "campaign.buttons.1.label.ar"],
@@ -106,6 +114,28 @@ describe("draft validation", () => {
   for (const [what, change, ...paths] of refused) {
     test(`refuses: ${what}`, () => assert.deepEqual(pathsAfter(change), paths));
   }
+
+  test("a banner keeps its countdown days, 0 included, and has none when the draft names none", () => {
+    const lookAfter = (days) => {
+      const draft = offerDraft();
+      draft.campaign.looks[1].countdown_days = days;
+      const { problems, value } = validateDraft(ID, draft, NOW);
+      assert.deepEqual(problems, []);
+      return value.campaign.looks[1];
+    };
+    assert.deepEqual(lookAfter(3), { type: "banner", return_days: 0, countdown_days: 3 });
+    assert.deepEqual(lookAfter(0), { type: "banner", return_days: 0, countdown_days: 0 });
+    assert.deepEqual(lookAfter(90), { type: "banner", return_days: 0, countdown_days: 90 });
+    assert.deepEqual(lookAfter(null), { type: "banner", return_days: 0 });
+    assert.deepEqual(lookAfter(undefined), { type: "banner", return_days: 0 });
+  });
+
+  test("a countdown without a discount may end whenever the campaign does", () => {
+    const draft = donateDraft();
+    draft.campaign.looks = [{ type: "banner", return_days: 0, countdown_days: 3 }];
+    draft.campaign.text.ar.banner = "سطر";
+    assert.deepEqual(pathsAfter(() => {}, draft), []);
+  });
 
   test("refuses an offer without a web_offer button", () => {
     const draft = donateDraft();
