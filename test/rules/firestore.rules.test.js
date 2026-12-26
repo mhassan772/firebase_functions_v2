@@ -1119,6 +1119,21 @@ describe("content_reports", () => {
     await assertFails(deleteDoc(doc(asUser("user-1"), "content_reports/user-1_p-534524")));
   });
 
+  test("each episode of a podcast is reported once, apart from the podcast itself", async () => {
+    const fromEpisode = (episodeId) => podcastReport({ episode: { episodeId, title: "حلقة", image: "" } });
+    await assertSucceeds(create("user-1", "user-1_p-534524", podcastReport()));
+    await assertSucceeds(create("user-1", "user-1_p-534524_e-1", fromEpisode("e-1")));
+    await assertSucceeds(getDoc(doc(asUser("user-1"), "content_reports/user-1_p-534524_e-2")));
+    await assertSucceeds(create("user-1", "user-1_p-534524_e-2", fromEpisode("e-2")));
+
+    await assertFails(create("user-1", "user-1_p-534524_e-1", fromEpisode("e-1")));
+    await assertFails(getDoc(doc(asUser("user-2"), "content_reports/user-1_p-534524_e-1")));
+    // The id names the episode the report carries, and only a report that carries one.
+    await assertFails(create("user-1", "user-1_p-534524_e-3", fromEpisode("e-4")));
+    await assertFails(create("user-1", "user-1_p-534524_e-3", podcastReport()));
+    await assertFails(create("user-2", "user-1_p-534524_e-3", fromEpisode("e-3")));
+  });
+
   test("a report under someone else's name, a wrong id, or as a guest is refused", async () => {
     await assertFails(create("user-2", "user-1_p-534524", podcastReport()));
     await assertFails(create("user-2", "user-2_p-534524", podcastReport()));
