@@ -447,8 +447,10 @@ service cloud.firestore {
       allow read, write, create, delete: if hasPortalRole('developer');
 
     }
-    // A user's report of a podcast or a book, one per user and item: the id is the reporter's uid
-    // and the item's id, and users cannot update, so a second report of the same item is refused.
+    // A user's report of a podcast, one of its episodes, or a book, one per user and item: the id is
+    // the reporter's uid and the item's id, and users cannot update, so a second report of the same
+    // item is refused. A report made from an episode adds the episode's id; app versions before 90.8
+    // send it under the podcast's id alone.
     // The reporter may get their own report to learn they already sent it; only admins list or act.
     match /content_reports/{reportId} {
       function isText(value, min, max) {
@@ -483,7 +485,9 @@ service cloud.firestore {
                'status', 'appVersion', 'platform', 'createdAt'])
           && d.uid == request.auth.uid
           && d.contentId is string
-          && reportId == request.auth.uid + '_' + d.contentId
+          && (reportId == request.auth.uid + '_' + d.contentId
+              || ('episode' in d
+                  && reportId == request.auth.uid + '_' + d.contentId + '_' + d.episode.episodeId))
           && ((d.contentType == 'podcast' && d.contentId.matches('p-[0-9]{1,20}'))
               || (d.contentType == 'book' && d.contentId.matches('[A-Za-z0-9_-]{1,128}')))
           && isText(d.title, 0, 500)
