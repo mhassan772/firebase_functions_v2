@@ -80,6 +80,7 @@ import {
 } from "../billing/logic";
 import { pendingPurchaseKeys } from "../billing/pass";
 import { destroyPayment, mountPayment, paymentHost, stripeFor, updatePayment, type CardFormStatus, type MountedPayment } from "../billing/stripe";
+import { wake } from "../billing/wake";
 import {
   accountLine,
   compact,
@@ -1022,6 +1023,8 @@ async function mountCardForm() {
   const host = document.getElementById("payment-host");
   const key = purchaseKey();
   if (!key || !offer || !host) return;
+  // The buyer is about to type a card: the payment's functions start meanwhile.
+  wake(["startWebPurchase", "finishWebPurchase"]);
   const mountId = ++form.mountId;
   const onStatus = (status: CardFormStatus) => {
     if (mountId !== form.mountId) return;

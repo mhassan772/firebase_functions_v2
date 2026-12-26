@@ -12,11 +12,10 @@ import { renderReauthentication, renderSignIn, type MountedView } from "../auth/
 import { accountCheckFrom, deletionFailureFrom, type AccountCheck } from "../delete/failures";
 import { fetchRenewingStores, STORE_SUBSCRIPTION_LINKS, type Store } from "../delete/storeSubscriptions";
 import { h, ltr } from "../dom";
-import { emulatorSettings, hostAndPort } from "../firebaseConfig";
+import { emulatorSettings, FUNCTIONS_REGION, hostAndPort } from "../firebaseConfig";
 import { STRINGS, langFromParam, type Lang, type Strings } from "../i18n";
 import { announce, focusSelector, focusLanguageToggle, heading, renderShell } from "../shell";
 
-const FUNCTIONS_REGION = "europe-west2";
 /// Longer than the SDK's default 70 s: a large account's purge can take minutes.
 const DELETE_TIMEOUT_MS = 5 * 60 * 1000;
 

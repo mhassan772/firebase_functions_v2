@@ -4,6 +4,7 @@ import "@fontsource/ibm-plex-sans-arabic/latin-400.css";
 import "@fontsource/ibm-plex-sans-arabic/latin-700.css";
 import "./style.css";
 
+import { wakeForAccountPage } from "./billing/wake";
 import { h } from "./dom";
 import { STRINGS, langFromParam, type Lang } from "./i18n";
 import { routeFor, type Route } from "./router";
@@ -38,7 +39,11 @@ function loadFailed(lang: Lang) {
   });
 }
 
-ROUTES[routeFor(location.pathname)]().then(
+const route = routeFor(location.pathname);
+// Before the page's own code is asked for, so the functions start while it downloads.
+if (route === "account") wakeForAccountPage(location.hash);
+
+ROUTES[route]().then(
   (route) => route.mount(),
   () => loadFailed(langFromParam(new URLSearchParams(location.search).get("lang"))),
 );

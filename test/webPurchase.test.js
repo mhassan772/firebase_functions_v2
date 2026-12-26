@@ -6,6 +6,7 @@ const { describe, test } = require("node:test");
 const { Timestamp } = require("firebase-admin/firestore");
 const { createFakeStripe } = require("./helpers/fakeStripeGateway");
 const {
+  answeringWakeUp,
   declineCategory,
   isCardError,
   isTokenError,
@@ -276,5 +277,27 @@ describe("refusals before any read", () => {
     await assert.rejects(handleFinishWebPurchase({ purchaseId: "a".repeat(32) }, context(), deps), (error) => reasonOf(error) === "sales_disabled");
     await assert.rejects(handleGetWebSubscription({}, context({ verified: false }), deps), (error) => reasonOf(error) === "sales_disabled");
     await assert.rejects(handleManageWebSubscription({ action: "cancel" }, context({ verified: false }), deps), (error) => reasonOf(error) === "sales_disabled");
+  });
+});
+
+describe("wake-up", () => {
+  test("a wake-up call is answered at once and never reaches the handler", () => {
+    const wrapped = answeringWakeUp(() => assert.fail("the handler ran"));
+    assert.deepEqual(wrapped({ wake: true }, {}), { awake: true });
+    assert.deepEqual(wrapped({ wake: true, code: "x" }, { auth: undefined }), { awake: true });
+  });
+
+  test("every other request reaches the handler unchanged", () => {
+    const seen = [];
+    const wrapped = answeringWakeUp((data, context) => {
+      seen.push([data, context]);
+      return "handled";
+    });
+    const context = { auth: { uid: "u" } };
+    for (const data of [null, undefined, {}, { wake: "true" }, { wake: 1 }, { wake: false }, { plan: "monthly" }, "wake", [true]]) {
+      assert.equal(wrapped(data, context), "handled");
+    }
+    assert.equal(seen.length, 9);
+    assert.deepEqual(seen[6], [{ plan: "monthly" }, context]);
   });
 });

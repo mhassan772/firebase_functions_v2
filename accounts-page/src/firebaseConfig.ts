@@ -26,7 +26,25 @@ export function emulatorSettings(): EmulatorSettings | null {
   };
 }
 
-export async function firebaseOptions(): Promise<FirebaseOptions> {
+/// Where the callables are deployed.
+export const FUNCTIONS_REGION = "europe-west2";
+
+let options: Promise<FirebaseOptions> | null = null;
+
+/// The project's web config. Everyone who asks shares one read; a failed read is forgotten, so a
+/// retry reads again.
+export function firebaseOptions(): Promise<FirebaseOptions> {
+  if (!options) {
+    const reading = readFirebaseOptions();
+    reading.catch(() => {
+      if (options === reading) options = null;
+    });
+    options = reading;
+  }
+  return options;
+}
+
+async function readFirebaseOptions(): Promise<FirebaseOptions> {
   if (import.meta.env.DEV) {
     const emulators = emulatorSettings();
     // The emulators ignore the key; a popup still needs some auth domain to be configured.

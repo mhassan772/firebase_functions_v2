@@ -1,5 +1,5 @@
 import * as functions from "firebase-functions";
-import { androidpublisher_v3, google } from "googleapis";
+import type { androidpublisher_v3 } from "googleapis";
 import {
   GOOGLE_PACKAGE_NAME,
   GOOGLE_SUBSCRIPTION_BASE_PLANS,
@@ -63,6 +63,10 @@ export function setPlayApi(api: PlayApi | undefined): void {
 }
 
 function googleapisPlayApi(): PlayApi {
+  // Loaded on first use, not with the module: the library is the slowest thing an instance loads
+  // at start, and every function's instance imports this file while few ever call Play.
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { google } = require("googleapis") as typeof import("googleapis");
   const auth = new google.auth.GoogleAuth({
     scopes: [ANDROID_PUBLISHER_SCOPE],
   });
