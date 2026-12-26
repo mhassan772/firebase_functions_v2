@@ -31,6 +31,26 @@ export interface WebCallableDeps {
   sleep?: (ms: number) => Promise<void>;
 }
 
+/** What a wake-up call gets back. */
+export const WAKE_UP_REPLY = { awake: true } as const;
+
+/**
+ * Answers `{wake: true}` at once, before the caller is looked at, and hands every other request to `handler`.
+ *
+ * An idle instance takes seconds to start. The accounts page sends this call while it is still
+ * loading, so the instance is running by the time the real call arrives. It reads and writes
+ * nothing, so it asks for no sign-in.
+ */
+export function answeringWakeUp<Data, Context, Result>(
+  handler: (data: Data, context: Context) => Result
+): (data: Data, context: Context) => Result | typeof WAKE_UP_REPLY {
+  return (data, context) => (isWakeUp(data) ? WAKE_UP_REPLY : handler(data, context));
+}
+
+function isWakeUp(data: unknown): boolean {
+  return typeof data === "object" && data !== null && (data as { wake?: unknown }).wake === true;
+}
+
 /** A callable context with the token claims and request the web callables read. */
 export interface WebCallerContext extends CallerContext {
   auth?: {

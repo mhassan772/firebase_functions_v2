@@ -3,12 +3,11 @@
 import type { FirebaseApp } from "firebase/app";
 import { connectFunctionsEmulator, getFunctions, httpsCallable, type Functions } from "firebase/functions";
 
-import { emulatorSettings, hostAndPort } from "../firebaseConfig";
+import { emulatorSettings, FUNCTIONS_REGION, hostAndPort } from "../firebaseConfig";
 import type { Lang } from "../i18n";
 import { withPass, type CheckoutPass } from "./pass";
 import type { FinishResult, LifetimeResult, ManageResult, Plan, PlansResponse, StartResult, SubscriptionResponse, SwitchResult } from "./logic";
 
-const FUNCTIONS_REGION = "europe-west2";
 /// A little over the purchase callable's own 120 s, so the server always answers first.
 const PURCHASE_TIMEOUT_MS = 130 * 1000;
 

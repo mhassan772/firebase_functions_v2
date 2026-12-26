@@ -57,6 +57,14 @@ export const STRIPE_WEB_SECRETS = {
   publishableKey: "STRIPE_WEB_PUBLISHABLE_KEY",
 } as const;
 
+/**
+ * Memory for the functions a buyer waits on, from the app's offer button to the payment.
+ *
+ * Memory sets the processor share too, and an idle instance's start is mostly processor work:
+ * at the default 256MB a start took 4 to 7 seconds, longer than the app waits for its link.
+ */
+export const WEB_CHECKOUT_MEMORY = "1GB" as const;
+
 export const WEB_CORS_ALLOWED_ORIGINS = [
   "http://localhost:5000",
   "https://mantooq-web.onrender.com",
